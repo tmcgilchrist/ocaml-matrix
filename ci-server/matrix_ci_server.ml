@@ -2,9 +2,9 @@ open Cmdliner
 open Matrix_ci_server
 
 module Stack = Tcpip_stack_socket.V4V6
-module Dream = Dream__mirage.Mirage.Make (Pclock) (Time) (Stack)
-module Client_routes = Client_routes.Make (Pclock) (Time) (Stack)
-module Federation_routes = Federation_routes.Make (Pclock) (Time) (Stack)
+module Dream = Dream__mirage.Mirage.Make (Stack)
+module Client_routes = Client_routes.Make (Stack)
+module Federation_routes = Federation_routes.Make (Stack)
 module Nss = Ca_certs_nss.Make (Pclock)
 
 let client_server port stack info =

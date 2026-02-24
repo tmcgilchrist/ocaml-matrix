@@ -2,13 +2,11 @@ open Store
 open Matrix_stos
 
 module Make
-    (Pclock : Mirage_clock.PCLOCK)
-    (Time : Mirage_time.S)
     (Stack : Tcpip.Stack.V4V6) =
 struct
-  module Dream = Dream__mirage.Mirage.Make (Pclock) (Time) (Stack)
+  module Dream = Dream__mirage.Mirage.Make (Stack)
   module Paf = Dream_paf_mirage.Paf_mirage.Make (Stack.TCP)
-  module Helper = Helper.Make (Pclock) (Time) (Stack)
+  module Helper = Helper.Make (Stack)
 
   let body =
     Dream.new_field ~name:"body" ~show_value:(fun _ -> "body promise") ()

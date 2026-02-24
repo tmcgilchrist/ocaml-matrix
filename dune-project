@@ -14,7 +14,7 @@
  (description "A minimalist matrix server for the hosting of CI trigerred messages")
  (tags ("org:mirage"))
  (depends
-  (ocaml (>= 4.11))
+  (ocaml (>= 5.2))
   (matrix-ctos (= :version))
   (matrix-stos (= :version))
    dream-mirage
@@ -38,7 +38,7 @@
     mirage-crypto-rng-mirage
     mirage-kv
     ca-certs-nss
-    (ppxlib (>= 0.16.0))
+    (ppxlib (>= 0.28.0))
     uuidm
     x509
     (shexp :with-test)))
@@ -49,12 +49,12 @@
  (description "Core library of the matrix spec")
  (tags ("org:mirage"))
  (depends
-  (ocaml (>= 4.11))
+  (ocaml (>= 5.2))
   (ezjsonm (>= 1.3))
    fmt
    logs
    (cmdliner (>= 1.1.0))
-   (ppxlib (>= 0.16.0))))
+   (ppxlib (>= 0.28.0))))
 
 (package
  (name matrix-ctos)
@@ -62,12 +62,12 @@
  (description "Library for the client to server endpoints of matrix protocole")
  (tags ("org:mirage"))
  (depends
-  (ocaml (>= 4.11))
+  (ocaml (>= 5.2))
   (matrix-common (= :version))
   (ezjsonm (>= 1.3))
    fmt
    logs
-  (ppxlib (>= 0.16.0))))
+  (ppxlib (>= 0.28.0))))
 
 (package
  (name matrix-stos)
@@ -75,14 +75,14 @@
  (description "Library for the server to server endpoints of matrix protocole")
  (tags ("org:mirage"))
  (depends
-  (ocaml (>= 4.11))
+  (ocaml (>= 5.2))
   (matrix-common (= :version))
   (ezjsonm (>= 1.3))
    fmt
    logs
    mirage-crypto-ec
    x509
-  (ppxlib (>= 0.16.0))))
+  (ppxlib (>= 0.28.0))))
 
 (package
  (name matrix-current)
@@ -90,7 +90,7 @@
  (description "A minimalist matrix client for an ocurrent plugin")
  (tags ("org:mirage"))
  (depends
-  (ocaml (>= 4.11))
+  (ocaml (>= 5.2))
   (matrix-ctos (= :version))
   (current (>= 0.6.4))
    cohttp
@@ -101,7 +101,7 @@
    fmt
    logs
    (lwt (>= 5.6.1))
- (ppxlib (>= 0.16.0))
+ (ppxlib (>= 0.28.0))
   uuidm
   (ppx_deriving_yojson (>= 3.7.0))
   (shexp :with-test)))

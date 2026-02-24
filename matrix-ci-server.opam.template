@@ -1,7 +1,6 @@
-# TODO Remove once https://github.com/aantron/dream/pull/283 is resolved
 pin-depends: [
-  ["dream-pure.dev"    "git+https://github.com/tmcgilchrist/dream.git#fcc20d00bf61a1c417aa38e18b62aa3d0962704e"]
-  ["dream.dev"         "git+https://github.com/tmcgilchrist/dream.git#fcc20d00bf61a1c417aa38e18b62aa3d0962704e"]
-  ["dream-mirage.dev"  "git+https://github.com/tmcgilchrist/dream.git#fcc20d00bf61a1c417aa38e18b62aa3d0962704e"]
-  ["dream-httpaf.dev"  "git+https://github.com/tmcgilchrist/dream.git#fcc20d00bf61a1c417aa38e18b62aa3d0962704e"]
+  ["dream-pure.dev"    "git+https://github.com/camlworks/dream.git#638ac87bfb606c3b320b3eebab305d2e774067cd"]
+  ["dream.dev"         "git+https://github.com/camlworks/dream.git#638ac87bfb606c3b320b3eebab305d2e774067cd"]
+  ["dream-mirage.dev"  "git+https://github.com/camlworks/dream.git#638ac87bfb606c3b320b3eebab305d2e774067cd"]
+  ["dream-httpaf.dev"  "git+https://github.com/camlworks/dream.git#638ac87bfb606c3b320b3eebab305d2e774067cd"]
 ]

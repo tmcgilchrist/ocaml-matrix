@@ -11,12 +11,12 @@ doc: "https://mirage.github.io/ocaml-matrix"
 bug-reports: "https://github.com/mirage/ocaml-matrix/issues"
 depends: [
   "dune" {>= "3.7"}
-  "ocaml" {>= "4.11"}
+  "ocaml" {>= "5.2"}
   "matrix-common" {= version}
   "ezjsonm" {>= "1.3"}
   "fmt"
   "logs"
-  "ppxlib" {>= "0.16.0"}
+  "ppxlib" {>= "0.28.0"}
   "odoc" {with-doc}
 ]
 build: [

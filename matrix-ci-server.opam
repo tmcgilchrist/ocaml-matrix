@@ -13,7 +13,7 @@ doc: "https://mirage.github.io/ocaml-matrix"
 bug-reports: "https://github.com/mirage/ocaml-matrix/issues"
 depends: [
   "dune" {>= "3.7"}
-  "ocaml" {>= "4.11"}
+  "ocaml" {>= "5.2"}
   "matrix-ctos" {= version}
   "matrix-stos" {= version}
   "dream-mirage"
@@ -37,7 +37,7 @@ depends: [
   "mirage-crypto-rng-mirage"
   "mirage-kv"
   "ca-certs-nss"
-  "ppxlib" {>= "0.16.0"}
+  "ppxlib" {>= "0.28.0"}
   "uuidm"
   "x509"
   "shexp" {with-test}
@@ -58,10 +58,9 @@ build: [
   ]
 ]
 dev-repo: "git+https://github.com/mirage/ocaml-matrix.git"
-# TODO Remove once https://github.com/aantron/dream/pull/283 is resolved
 pin-depends: [
-  ["dream-pure.dev"    "git+https://github.com/tmcgilchrist/dream.git#fcc20d00bf61a1c417aa38e18b62aa3d0962704e"]
-  ["dream.dev"         "git+https://github.com/tmcgilchrist/dream.git#fcc20d00bf61a1c417aa38e18b62aa3d0962704e"]
-  ["dream-mirage.dev"  "git+https://github.com/tmcgilchrist/dream.git#fcc20d00bf61a1c417aa38e18b62aa3d0962704e"]
-  ["dream-httpaf.dev"  "git+https://github.com/tmcgilchrist/dream.git#fcc20d00bf61a1c417aa38e18b62aa3d0962704e"]
+  ["dream-pure.dev"    "git+https://github.com/camlworks/dream.git#638ac87bfb606c3b320b3eebab305d2e774067cd"]
+  ["dream.dev"         "git+https://github.com/camlworks/dream.git#638ac87bfb606c3b320b3eebab305d2e774067cd"]
+  ["dream-mirage.dev"  "git+https://github.com/camlworks/dream.git#638ac87bfb606c3b320b3eebab305d2e774067cd"]
+  ["dream-httpaf.dev"  "git+https://github.com/camlworks/dream.git#638ac87bfb606c3b320b3eebab305d2e774067cd"]
 ]
