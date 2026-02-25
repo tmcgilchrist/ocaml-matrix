@@ -42,8 +42,8 @@ struct
       |> Json_encoding.canonize
       |> Ezjsonm.value_to_string in
     let sha256 =
-      Mirage_crypto.Hash.SHA256.digest (Cstruct.of_string string_pdu)
-      |> Cstruct.to_string
+      Digestif.SHA256.digest_string string_pdu
+      |> Digestif.SHA256.to_raw_string
       |> Base64.encode_string ~pad:false ~alphabet:Base64.default_alphabet in
     let hash = Pdu.Hashes.make ~sha256 () in
     let pdu = Pdu.set_hashes pdu (Some hash) in
@@ -53,9 +53,7 @@ struct
       |> Json_encoding.canonize
       |> Ezjsonm.value_to_string in
     let signature =
-      Mirage_crypto_ec.Ed25519.sign ~key:t.priv_key
-        (Cstruct.of_string string_pdu)
-      |> Cstruct.to_string
+      Mirage_crypto_ec.Ed25519.sign ~key:t.priv_key string_pdu
       |> Base64.encode_string ~pad:false in
     let signatures = Pdu.get_signatures pdu in
     let signatures =
@@ -81,8 +79,8 @@ struct
       |> Json_encoding.canonize
       |> Ezjsonm.value_to_string in
     let sha256 =
-      Mirage_crypto.Hash.SHA256.digest (Cstruct.of_string string_pdu)
-      |> Cstruct.to_string
+      Digestif.SHA256.digest_string string_pdu
+      |> Digestif.SHA256.to_raw_string
       |> Base64.encode_string ~pad:false ~alphabet in
     sha256
 
@@ -104,7 +102,7 @@ struct
     try
       let%lwt resp, body = Paf_cohttp.get ~headers ~ctx:t.ctx uri in
       let%lwt body = Cohttp_lwt.Body.to_string body in
-      match Cohttp_lwt.Response.status resp with
+      match Cohttp.Response.status resp with
       | `OK -> (
         let well_known =
           Json_encoding.destruct Response.encoding
@@ -152,7 +150,7 @@ struct
     match Base64.decode ~pad:false key with
     | Error _ -> Lwt.return false
     | Ok key -> (
-      match Mirage_crypto_ec.Ed25519.pub_of_cstruct (Cstruct.of_string key) with
+      match Mirage_crypto_ec.Ed25519.pub_of_octets key with
       | Error _ -> Lwt.return false
       | Ok key -> (
         match Base64.decode ~pad:false signature with
@@ -160,8 +158,8 @@ struct
         | Ok signature ->
           let verify =
             Mirage_crypto_ec.Ed25519.verify ~key
-              (Cstruct.of_string signature)
-              ~msg:(Cstruct.of_string string_pdu) in
+              signature
+              ~msg:string_pdu in
           Lwt.return verify))
 
   let check_event_signature (t : Common_routes.t) origin event =
@@ -275,7 +273,7 @@ struct
           ~pdus:events ()
         |> Json_encoding.construct Request.encoding in
       let content = Some body in
-      let txn_id = Uuidm.(v `V4 |> to_string) in
+      let txn_id = Uuidm.(v4_gen (Random.State.make_self_init ()) () |> to_string) in
       let path = "/_matrix/federation/v1/send/" ^ txn_id in
       let%lwt host, port = resolve_server_name t server_name in
       let uri = Uri.make ~scheme:"https" ~port ~host ~path () in
@@ -287,8 +285,7 @@ struct
         |> Json_encoding.sort
         |> Ezjsonm.value_to_string in
       let signature =
-        Mirage_crypto_ec.Ed25519.sign ~key:t.priv_key (Cstruct.of_string json)
-        |> Cstruct.to_string
+        Mirage_crypto_ec.Ed25519.sign ~key:t.priv_key json
         |> Base64.encode_string ~pad:false in
       let headers =
         Cohttp.Header.add headers "Authorization"

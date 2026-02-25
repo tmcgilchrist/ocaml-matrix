@@ -23,8 +23,8 @@ module User = struct
       Logs.err (fun m -> m "user id %s already exists" user_id);
       Lwt.return 1
     | None -> (
-      Mirage_crypto_rng_lwt.initialize (module Mirage_crypto_rng.Fortuna);
-      let salt = Cstruct.to_string @@ Mirage_crypto_rng.generate 32 in
+      Mirage_crypto_rng_unix.use_default ();
+      let salt = Mirage_crypto_rng.generate 32 in
       let digest = Digestif.BLAKE2B.hmac_string ~key:salt password in
       let hashed = Digestif.BLAKE2B.to_hex digest in
       let%lwt tree = Store.tree store in

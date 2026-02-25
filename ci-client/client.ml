@@ -190,7 +190,7 @@ let send_state
 let post ~job ~room_id ctx message =
   let pool = ctx.pool in
   Token.with_token ~job ~pool ctx.token @@ fun auth_token ->
-  let txn_id = Uuidm.(v `V4 |> to_string) in
+  let txn_id = Uuidm.(v4_gen (Random.State.make_self_init ()) () |> to_string) in
   let message = Room_event.Put.Message_event.Request.make ~event:message () in
   let+ () =
     send_message ~job ~pool ctx.server (Some auth_token) txn_id message room_id

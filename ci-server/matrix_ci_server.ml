@@ -5,7 +5,7 @@ module Stack = Tcpip_stack_socket.V4V6
 module Dream = Dream__mirage.Mirage.Make (Stack)
 module Client_routes = Client_routes.Make (Stack)
 module Federation_routes = Federation_routes.Make (Stack)
-module Nss = Ca_certs_nss.Make (Pclock)
+module Nss = Ca_certs_nss
 
 let client_server port stack info =
   let router = Dream.logger @@ Client_routes.router info in
@@ -24,7 +24,7 @@ let read_key file =
   really_input ic bytes 0 len;
   match
     Rresult.R.error_msg_to_invalid_arg
-      (X509.Private_key.decode_pem (Cstruct.of_bytes bytes))
+      (X509.Private_key.decode_pem (Bytes.to_string bytes))
   with
   | `ED25519 key -> key, Mirage_crypto_ec.Ed25519.pub_of_priv key
   | _ -> raise @@ Invalid_argument "Not an ED25519 key"
@@ -63,7 +63,7 @@ let fill ctx federation_port =
       | {Unix.h_addr_list; _} when Array.length h_addr_list > 0 ->
         let ipaddr = Ipaddr_unix.of_inet_addr h_addr_list.(0) in
         let authenticator = Result.get_ok (Nss.authenticator ()) in
-        let cfg = Tls.Config.client ~authenticator () in
+        let cfg = Result.get_ok (Tls.Config.client ~authenticator ()) in
         Lwt.return_some (Stack.tcp stack, cfg, Some domain_name, ipaddr, port)
       | _ -> Lwt.return_none) in
   let k1 stack scheme port ipaddr =
@@ -71,7 +71,7 @@ let fill ctx federation_port =
     | `HTTP -> Lwt.return_none
     | `HTTPS ->
       let authenticator = Result.get_ok (Nss.authenticator ()) in
-      let cfg = Tls.Config.client ~authenticator () in
+      let cfg = Result.get_ok (Tls.Config.client ~authenticator ()) in
       Lwt.return_some (Stack.tcp stack, cfg, None, ipaddr, port) in
   let ctx =
     Mimic.fold tls_edn

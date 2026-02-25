@@ -5,7 +5,6 @@ module Make
     (Stack : Tcpip.Stack.V4V6) =
 struct
   module Dream = Dream__mirage.Mirage.Make (Stack)
-  module Paf = Dream_paf_mirage.Paf_mirage.Make (Stack.TCP)
   module Helper = Helper.Make (Stack)
 
   let body =
@@ -147,7 +146,7 @@ struct
     match Base64.decode ~pad:false key with
     | Error _ -> Lwt.return (request, false)
     | Ok key -> (
-      match Mirage_crypto_ec.Ed25519.pub_of_cstruct (Cstruct.of_string key) with
+      match Mirage_crypto_ec.Ed25519.pub_of_octets key with
       | Error _ -> Lwt.return (request, false)
       | Ok key -> (
         match Base64.decode ~pad:false signature with
@@ -155,8 +154,8 @@ struct
         | Ok signature ->
           let verify =
             Mirage_crypto_ec.Ed25519.verify ~key
-              (Cstruct.of_string signature)
-              ~msg:(Cstruct.of_string json) in
+              signature
+              ~msg:json in
           Lwt.return (request, verify)))
 
   (** Notes:

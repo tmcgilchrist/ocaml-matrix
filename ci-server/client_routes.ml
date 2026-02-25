@@ -53,9 +53,9 @@ struct
           else
             let device =
               match Request.get_device_id login with
-              | None -> Uuidm.(v `V4 |> to_string)
+              | None -> Uuidm.(v4_gen (Random.State.make_self_init ()) () |> to_string)
               | Some device -> Fmt.str "%s:%s" device user_id in
-            let token = Uuidm.(v `V4 |> to_string) in
+            let token = Uuidm.(v4_gen (Random.State.make_self_init ()) () |> to_string) in
             let%lwt tree = Store.tree t.store in
             (* add token *)
             let%lwt tree =
@@ -186,7 +186,7 @@ struct
           | Some user_id -> (
             let%lwt tree = Store.tree t.store in
             let room_id =
-              "!" ^ Uuidm.(v `V4 |> to_string) ^ ":" ^ t.server_name in
+              "!" ^ Uuidm.(v4_gen (Random.State.make_self_init ()) () |> to_string) ^ ":" ^ t.server_name in
             (* Create the state events of the room *)
             let auth_events = [] in
             let depth = 1 in
@@ -645,31 +645,132 @@ struct
      forgotten to use the authentication middleware. But we might prefer having
      a clean error than a simple raise. Or maybe a 5XX would be more appropriate *)
 
+  let versions _request =
+    Dream.json {|{"versions": ["r0.6.1", "v1.1", "v1.2"]}|}
+
+  let register t request =
+    let%lwt _request, body = Middleware.body request in
+    let%lwt body = body in
+    let json = Ezjsonm.value_from_string body in
+    let auth_type =
+      try Some (Ezjsonm.get_string (Ezjsonm.find json ["auth"; "type"]))
+      with _ -> None in
+    match auth_type with
+    | None ->
+      let session =
+        Uuidm.(v4_gen (Random.State.make_self_init ()) () |> to_string) in
+      Dream.json ~status:`Unauthorized
+        (Fmt.str
+           {|{"flows": [{"stages": ["m.login.dummy"]}], "params": {}, "session": "%s"}|}
+           session)
+    | Some "m.login.dummy" -> (
+      let gen = Random.State.make_self_init () in
+      let username =
+        try Ezjsonm.get_string (Ezjsonm.find json ["username"])
+        with _ -> Uuidm.(v4_gen gen () |> to_string) in
+      let user_id = Identifiers.User_id.to_string username t.server_name in
+      let%lwt existing = Store.find t.store ["users"; user_id; "username"] in
+      match existing with
+      | Some _ ->
+        Dream.json ~status:`Bad_Request
+          {|{"errcode": "M_USER_IN_USE", "error": "User ID already taken."}|}
+      | None -> (
+        let password =
+          try Ezjsonm.get_string (Ezjsonm.find json ["password"])
+          with _ -> "" in
+        let salt = Uuidm.(v4_gen gen () |> to_string) in
+        let digest = Digestif.BLAKE2B.hmac_string ~key:salt password in
+        let hashed = Digestif.BLAKE2B.to_hex digest in
+        let device_id =
+          try Ezjsonm.get_string (Ezjsonm.find json ["device_id"])
+          with _ -> Uuidm.(v4_gen gen () |> to_string) in
+        let token = Uuidm.(v4_gen gen () |> to_string) in
+        let inhibit_login =
+          try Ezjsonm.get_bool (Ezjsonm.find json ["inhibit_login"])
+          with _ -> false in
+        let%lwt tree = Store.tree t.store in
+        let%lwt tree =
+          Store.Tree.add tree ["users"; user_id; "username"] user_id in
+        let%lwt tree =
+          Store.Tree.add tree ["users"; user_id; "salt"] salt in
+        let%lwt tree =
+          Store.Tree.add tree ["users"; user_id; "password"] hashed in
+        let%lwt tree =
+          if inhibit_login then Lwt.return tree
+          else
+            let%lwt tree =
+              Store.Tree.add tree ["devices"; device_id; "user_id"] user_id in
+            let%lwt tree =
+              Store.Tree.add tree ["devices"; device_id; "token"] token in
+            let%lwt tree =
+              Store.Tree.add tree
+                ["users"; user_id; "devices"; device_id] device_id in
+            let%lwt tree =
+              Store.Tree.add tree ["tokens"; token; "device"] device_id in
+            let expires_at =
+              Float.to_string @@ (Unix.gettimeofday () +. 3600.) in
+            Store.Tree.add tree ["tokens"; token; "expires_at"] expires_at in
+        let%lwt return =
+          Store.set_tree
+            ~info:(info t ~message:"register user")
+            t.store [] tree in
+        match return with
+        | Ok () ->
+          if inhibit_login then
+            Dream.json
+              (Fmt.str {|{"user_id": "%s", "home_server": "%s"}|}
+                 user_id t.server_name)
+          else
+            Dream.json
+              (Fmt.str
+                 {|{"user_id": "%s", "access_token": "%s", "home_server": "%s", "device_id": "%s"}|}
+                 user_id token t.server_name device_id)
+        | Error write_error ->
+          Dream.error (fun m ->
+              m "Write error: %a"
+                (Irmin.Type.pp Store.write_error_t)
+                write_error);
+          Dream.json ~status:`Internal_Server_Error
+            {|{"errcode": "M_UNKNOWN"}|}))
+    | Some _ ->
+      Dream.json ~status:`Bad_Request
+        {|{"errcode": "M_UNKNOWN", "error": "Unsupported auth type"}|}
+
+  let sync _request =
+    let next_batch = string_of_int (Float.to_int (Unix.time ())) in
+    Dream.json (Fmt.str {|{"next_batch": "%s"}|} next_batch)
+
   let router (t : Common_routes.t) =
+    let versioned_routes =
+      [
+        Dream.scope ""
+          [Middleware.Rate_limit.rate_limited]
+          [Dream.post "/login" (login t)];
+        Dream.get "/directory/room/:alias" (resolve_alias t);
+        Dream.post "/register" (register t);
+        Dream.scope ""
+          [Middleware.is_logged t]
+          [
+            Dream.post "/createRoom" (create_room t);
+            Dream.put "/rooms/:room_id/state/:event_type/:state_key"
+              (state t ~with_state_key:true);
+            Dream.put "/rooms/:room_id/state/:event_type/"
+              (state t ~with_state_key:false);
+            Dream.put "/rooms/:room_id/send/:event_type/:txn_id"
+              (send t);
+            Dream.post "/logout" (logout t);
+            Dream.get "/sync" sync;
+          ];
+      ] in
     Dream.router
       [
         Dream.scope "/_matrix" []
           [
             Dream.scope "/client" []
               [
-                Dream.scope "/r0" []
-                  [
-                    Dream.scope ""
-                      [Middleware.Rate_limit.rate_limited]
-                      [Dream.post "/login" (login t)];
-                    Dream.get "/directory/room/:alias" (resolve_alias t);
-                    Dream.scope ""
-                      [Middleware.is_logged t]
-                      [
-                        Dream.post "/createRoom" (create_room t);
-                        Dream.put "/rooms/:room_id/state/:event_type/:state_key"
-                          (state t ~with_state_key:true);
-                        Dream.put "/rooms/:room_id/state/:event_type/"
-                          (state t ~with_state_key:false);
-                        Dream.put "/rooms/:room_id/send/:event_type/:txn_id"
-                          (send t); Dream.post "/logout" (logout t);
-                      ];
-                  ];
+                Dream.get "/versions" versions;
+                Dream.scope "/r0" [] versioned_routes;
+                Dream.scope "/v3" [] versioned_routes;
               ];
           ];
       ]

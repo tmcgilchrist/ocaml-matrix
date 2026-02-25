@@ -13,9 +13,12 @@
   paf_cohttp)
  (libraries
   dream-mirage
+  h1
+  paf
   matrix-ctos
   matrix-stos
   angstrom
+  digestif
   irmin-git.unix
   fmt
   logs
@@ -50,7 +53,7 @@
  (modules matrix_ci_server_setup)
  (libraries
    irmin-git.unix
-   mirage-crypto-rng-lwt
+   mirage-crypto-rng.unix
    fmt.tty
    logs.cli
    cmdliner)

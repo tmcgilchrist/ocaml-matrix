@@ -23,6 +23,7 @@
   (angstrom (>= 0.15.0))
    base64
    bheap
+   digestif
    (cmdliner (>= 1.1.0))
    (ezjsonm (>= 1.3))
     fmt
@@ -31,7 +32,7 @@
     logs
     (tcpip (>= 7.0.0))
     mirage-crypto-ec
-    mirage-crypto-rng-lwt
+    mirage-crypto-rng
     mirage-time
     mirage-time-unix
     mirage-clock-unix
