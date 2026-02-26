@@ -841,6 +841,5 @@ module Events : sig
 
     val encoding : t encoding
     val redact : t encoding
-    val get_event_content : t -> Event_content.t
   end
 end
