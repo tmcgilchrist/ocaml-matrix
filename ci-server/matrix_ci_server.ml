@@ -1,20 +1,54 @@
 open Cmdliner
 open Matrix_ci_server
 
-module Stack = Tcpip_stack_socket.V4V6
+(* CR: This works around a bug in tcpip (9.0.1) Tcp_socket.shutdown which
+   does not catch ENOTCONN. The proper fix belongs upstream in tcpip --
+   Tcp_socket.close already catches EBADF with the same pattern. Remove
+   this wrapper once https://github.com/mirage/mirage-tcpip/issues/XXX
+   is resolved. *)
+module Stack = struct
+  include Tcpip_stack_socket.V4V6
+
+  module TCP = struct
+    include Tcpip_stack_socket.V4V6.TCP
+
+    let shutdown fd mode =
+      Lwt.catch
+        (fun () -> Tcpip_stack_socket.V4V6.TCP.shutdown fd mode)
+        (function
+          | Unix.Unix_error (Unix.ENOTCONN, _, _) -> Lwt.return_unit
+          | exn -> Lwt.fail exn)
+  end
+end
 module Dream = Dream__mirage.Mirage.Make (Stack)
 module Client_routes = Client_routes.Make (Stack)
 module Federation_routes = Federation_routes.Make (Stack)
 module Nss = Ca_certs_nss
 
+let load_tls_cfg cert_path key_path =
+  let read path =
+    let ic = open_in path in
+    let len = in_channel_length ic in
+    let buf = Bytes.create len in
+    really_input ic buf 0 len;
+    close_in ic;
+    Bytes.to_string buf
+  in
+  let certs =
+    Result.get_ok (X509.Certificate.decode_pem_multiple (read cert_path)) in
+  let key =
+    Result.get_ok (X509.Private_key.decode_pem (read key_path)) in
+  Result.get_ok
+    (Tls.Config.server ~certificates:(`Single (certs, key)) ())
+
 let client_server port stack info =
   let router = Dream.logger @@ Client_routes.router info in
   Dream.http ~port (Stack.tcp stack) router
 
-let federation_server port stack info =
+let federation_server ?cfg port stack info =
   let router =
     Dream.logger @@ Federation_routes.router info in
-  Dream.https ~port (Stack.tcp stack) router
+  Dream.https ~port (Stack.tcp stack) ?cfg router
 
 (* Rework the function for something cleaner (especially the rais part) *)
 let read_key file =
@@ -30,21 +64,20 @@ let read_key file =
   | _ -> raise @@ Invalid_argument "Not an ED25519 key"
 
 module TLS = struct
-  include Tls_mirage.Make (Tcpip_stack_socket.V4V6.TCP)
+  include Tls_mirage.Make (Stack.TCP)
   open Lwt.Infix
 
   let ( >>? ) = Lwt_result.bind
 
   type endpoint =
-    Tcpip_stack_socket.V4V6.TCP.t
+    Stack.TCP.t
     * Tls.Config.client
     * [ `host ] Domain_name.t option
     * Ipaddr.t
     * int
 
   let connect (stack, tls, host, ipaddr, port) =
-    let open Tcpip_stack_socket.V4V6 in
-    TCP.create_connection stack (ipaddr, port)
+    Stack.TCP.create_connection stack (ipaddr, port)
     >|= Rresult.R.reword_error (fun err -> `Read err)
     >>? fun flow ->
     client_of_flow tls ?host flow >>= fun flow -> Lwt.return flow
@@ -53,8 +86,25 @@ end
 let tls_edn, _tls_protocol = Mimic.register ~priority:10 ~name:"tls" (module TLS)
 let witness_stack = Mimic.make ~name:"stack"
 
-let fill ctx federation_port =
+let make_authenticator ca_cert =
+  match ca_cert with
+  | None -> Result.get_ok (Nss.authenticator ())
+  | Some path ->
+    let pem =
+      let ic = open_in path in
+      let len = in_channel_length ic in
+      let buf = Bytes.create len in
+      really_input ic buf 0 len;
+      close_in ic;
+      Bytes.to_string buf
+    in
+    let ca_certs = Result.get_ok (X509.Certificate.decode_pem_multiple pem) in
+    let time () = Some (Mirage_ptime.now ()) in
+    X509.Authenticator.chain_of_trust ~time ca_certs
+
+let fill ?ca_cert ctx federation_port =
   let open Mimic in
+  let authenticator = make_authenticator ca_cert in
   let k0 stack scheme port domain_name =
     match scheme with
     | `HTTP -> Lwt.return_none
@@ -62,7 +112,6 @@ let fill ctx federation_port =
       match Unix.gethostbyname (Domain_name.to_string domain_name) with
       | {Unix.h_addr_list; _} when Array.length h_addr_list > 0 ->
         let ipaddr = Ipaddr_unix.of_inet_addr h_addr_list.(0) in
-        let authenticator = Result.get_ok (Nss.authenticator ()) in
         let cfg = Result.get_ok (Tls.Config.client ~authenticator ()) in
         Lwt.return_some (Stack.tcp stack, cfg, Some domain_name, ipaddr, port)
       | _ -> Lwt.return_none) in
@@ -70,7 +119,6 @@ let fill ctx federation_port =
     match scheme with
     | `HTTP -> Lwt.return_none
     | `HTTPS ->
-      let authenticator = Result.get_ok (Nss.authenticator ()) in
       let cfg = Result.get_ok (Tls.Config.client ~authenticator ()) in
       Lwt.return_some (Stack.tcp stack, cfg, None, ipaddr, port) in
   let ctx =
@@ -103,9 +151,9 @@ let stack_of_addr addr =
   in
   Stack.connect udp_socket tcp_socket
 
-let fill_http ctx federation_port stack =
+let fill_http ?ca_cert ctx federation_port stack =
   let ctx = Mimic.add witness_stack stack ctx in
-  let ctx = fill Mimic.(add Paf_cohttp.sleep sleep ctx) federation_port in
+  let ctx = fill ?ca_cert Mimic.(add Paf_cohttp.sleep sleep ctx) federation_port in
   ctx
 
 let main
@@ -115,12 +163,20 @@ let main
     client_port
     federation_port
     store_path
+    tls_cert
+    tls_key
+    ca_cert
     () =
   let priv_key, pub_key = read_key key_path in
+  let tls_cfg =
+    match tls_cert, tls_key with
+    | Some cert, Some key -> Some (load_tls_cfg cert key)
+    | _ -> None
+  in
   Lwt_main.run
     (let%lwt stack = stack_of_addr addr in
      let ctx = Mimic.empty in
-     let ctx = fill_http ctx federation_port stack in
+     let ctx = fill_http ?ca_cert ctx federation_port stack in
      let config = Irmin_git.config store_path in
      let%lwt repo = Store.Store.Repo.v config in
      let%lwt store = Store.Store.main repo in
@@ -130,7 +186,7 @@ let main
      Lwt.join
        [
          client_server client_port stack info;
-         federation_server federation_port stack info;
+         federation_server ?cfg:tls_cfg federation_port stack info;
        ])
 
 let setup level =
@@ -179,6 +235,27 @@ let store_path =
     & info ["store_path"] ~docv:"store_path"
         ~doc:"the path to the irmin git store, default to `/tmp/ocaml-matrix`")
 
+let tls_cert =
+  Arg.(
+    value
+    & opt (some string) None
+    & info ["tls-cert"] ~docv:"FILE"
+        ~doc:"path to a PEM-encoded TLS certificate chain for the federation server")
+
+let tls_key =
+  Arg.(
+    value
+    & opt (some string) None
+    & info ["tls-key"] ~docv:"FILE"
+        ~doc:"path to the PEM-encoded TLS private key for the federation server")
+
+let ca_cert =
+  Arg.(
+    value
+    & opt (some string) None
+    & info ["ca-cert"] ~docv:"FILE"
+        ~doc:"path to an additional PEM-encoded CA certificate to trust for outgoing federation")
+
 let () =
   let info =
     let doc = "poc of a matrix server" in
@@ -194,4 +271,7 @@ let () =
             $ client_port
             $ federation_port
             $ store_path
+            $ tls_cert
+            $ tls_key
+            $ ca_cert
             $ Term.(const setup $ Logs_cli.level ())))

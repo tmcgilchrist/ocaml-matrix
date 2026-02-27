@@ -21,11 +21,17 @@ cd /tmp/ocaml-matrix/
 git init
 touch root
 git add root
-git commit -m "init"
+git commit -m "init" || true
 cd /var/lib/matrix-server/
 
 # Generate server signing key (ED25519)
 openssl genpkey -algorithm Ed25519 -out /var/lib/matrix-server/key
 
 # Start server
-exec matrix-ci-server-bin "$SERVER_NAME" "foo,/var/lib/matrix-server/key"
+EXTRA_ARGS=""
+if [ -f /complement/ca/ca.crt ]; then
+    EXTRA_ARGS="--tls-cert /var/lib/matrix-server/server.crt \
+                --tls-key /var/lib/matrix-server/server.key \
+                --ca-cert /complement/ca/ca.crt"
+fi
+exec matrix-ci-server-bin "$SERVER_NAME" "foo,/var/lib/matrix-server/key" $EXTRA_ARGS
