@@ -28,20 +28,23 @@ jobs:
 
       - name: Run Complement tests
         run: |
+          mkdir -p /tmp/complement-results
           cd /tmp/complement
           COMPLEMENT_BASE_IMAGE=ocaml-matrix-complement \
           COMPLEMENT_DEBUG=1 \
           COMPLEMENT_ALWAYS_PRINT_SERVER_LOGS=1 \
               gotestsum --format pkgname \
-              --jsonfile /tmp/complement-results.jsonl \
-              --junitfile /tmp/complement-results.xml \
+              --jsonfile /tmp/complement-results/results.jsonl \
+              --junitfile /tmp/complement-results/results.xml \
               -- -count=1 -timeout 300s ./tests/csapi/... || true
+
+      - name: Test report
+        if: always()
+        run: ./scripts/complement-report.sh /tmp/complement-results/results.jsonl || true
 
       - name: Upload results
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: complement-results
-          path: |
-            /tmp/complement-results.jsonl
-            /tmp/complement-results.xml
+          path: /tmp/complement-results/
