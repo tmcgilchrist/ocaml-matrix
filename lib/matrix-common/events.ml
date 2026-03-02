@@ -1325,6 +1325,7 @@ module Event_content = struct
     | Room_key_request of Room_key_request.t
     | Forwarded_room_key of Forwarded_room_key.t
     | Dummy of Dummy.t
+    | Raw of Ezjsonm.value
 
   let encoding =
     union
@@ -1428,6 +1429,9 @@ module Event_content = struct
         case Dummy.encoding
           (function Dummy t -> Some t | _ -> None)
           (fun t -> Dummy t);
+        case Custom.encoding
+          (function Raw t -> Some {Custom.content = t} | _ -> None)
+          (fun t -> Raw t.Custom.content);
       ]
 
   let get_type = function
@@ -1464,6 +1468,7 @@ module Event_content = struct
     | Room_key_request _ -> "m.room_key_request"
     | Forwarded_room_key _ -> "m.forwarded_room_key"
     | Dummy _ -> "m.dummy"
+    | Raw _ -> "raw"
 
   let redact =
     union
@@ -1513,6 +1518,7 @@ module Event_content = struct
             | Room_key_request _ -> Some ()
             | Forwarded_room_key _ -> Some ()
             | Dummy _ -> Some ()
+            | Raw _ -> Some ()
             | _ -> None)
           (fun _ -> assert false);
       ]
@@ -1536,9 +1542,14 @@ module Event = struct
     let of_tuple v =
       let (event_type, event_content), signatures = v in
       {event_type; event_content; signatures} in
+    let raw_default =
+      case
+        (Content.content Event_content.Custom.encoding)
+        (function Event_content.Raw t -> Some {Event_content.Custom.content = t} | _ -> None)
+        (fun t -> Raw t.Event_content.Custom.content) in
     let with_tuple =
       merge_objs
-        (cond
+        (cond ~default:raw_default
            (obj1 (req "type" string))
            [
              ( "m.room.aliases",
@@ -1924,9 +1935,14 @@ module Pdu = struct
         event_type;
         unsigned;
       } in
+    let pdu_raw_default =
+      case
+        (Content.content Event_content.Custom.encoding)
+        (function Event_content.Raw t -> Some {Event_content.Custom.content = t} | _ -> None)
+        (fun t -> Raw t.Event_content.Custom.content) in
     let with_tuple =
       merge_objs
-        (cond
+        (cond ~default:pdu_raw_default
            (obj1 (req "type" string))
            [
              ( "m.room.aliases",
@@ -2099,6 +2115,11 @@ module Pdu = struct
                  (Content.content Event_content.Dummy.encoding)
                  (function Event_content.Dummy t -> Some t | _ -> None)
                  (fun t -> Dummy t) );
+             ( "*",
+               case
+                 (Content.content Event_content.Custom.encoding)
+                 (function Event_content.Raw t -> Some {Event_content.Custom.content = t} | _ -> None)
+                 (fun t -> Raw t.Event_content.Custom.content) );
            ])
         (merge_objs
            (obj10
@@ -2162,9 +2183,13 @@ module Pdu = struct
         event_type;
         unsigned;
       } in
+    let pdu_redact_raw_default =
+      case (Content.content unit)
+        (function Event_content.Raw _ -> Some () | _ -> None)
+        (fun _ -> assert false) in
     let with_tuple =
       merge_objs
-        (cond
+        (cond ~default:pdu_redact_raw_default
            (obj1 (req "type" string))
            [
              ( "m.room.aliases",
@@ -2309,6 +2334,10 @@ module Pdu = struct
              ( "m.dummy",
                case (Content.content unit)
                  (function Event_content.Dummy _ -> Some () | _ -> None)
+                 (fun _ -> assert false) );
+             ( "*",
+               case (Content.content unit)
+                 (function Event_content.Raw _ -> Some () | _ -> None)
                  (fun _ -> assert false) );
            ])
         (merge_objs

@@ -78,7 +78,7 @@ type _ encoding =
   | Custom : 't repr_agnostic_custom -> 't encoding
   | Conv : ('a -> 'b) * ('b -> 'a) * 'b encoding -> 'a encoding
   | Union : 't case list -> 't encoding
-  | Cond : 'a encoding * ('a * 'b case) list -> ('a * 'b) encoding
+  | Cond : 'a encoding * ('a * 'b case) list * 'b case option -> ('a * 'b) encoding
 
 and 'a bounds = {minimum: 'a option; maximum: 'a option}
 
@@ -153,10 +153,14 @@ let construct enc v =
             | Some v -> construct encoding v
             | None -> do_cases rest) in
         do_cases cases
-    | Cond (t, cases) -> (
+    | Cond (t, cases, default) -> (
       let w k = construct t k in
       let wv k v =
-        let case = List.assoc k cases in
+        let case = match List.assoc_opt k cases with
+          | Some c -> c
+          | None -> (match default with
+            | Some c -> c
+            | None -> invalid_arg "Json_encoding.construct: no matching case in Cond") in
         match case with
         | Case {encoding; proj; _} -> (
           match proj v with
@@ -263,13 +267,16 @@ let rec destruct : type t. t encoding -> Ezjsonm.value -> t = function
           try inj (destruct encoding v)
           with err -> do_cases (err :: errs) rest) in
       do_cases [] cases
-  | Cond (t, cases) -> (
+  | Cond (t, cases, default) -> (
     let d = destruct_obj t in
     fun v ->
       match v with
       | `O fields -> (
         let r, rest, _ign = d fields in
-        match List.assoc_opt r cases with
+        let case_opt = match List.assoc_opt r cases with
+          | Some _ as c -> c
+          | None -> default in
+        match case_opt with
         | Some (Case {encoding; inj; _}) -> r, inj (destruct encoding (`O rest))
         | None ->
           raise
@@ -341,11 +348,14 @@ and destruct_obj :
             inj r, rest, ign
           with err -> do_cases (err :: errs) rest) in
       do_cases [] cases
-  | Cond (t, cases) -> (
+  | Cond (t, cases, default) -> (
     let d = destruct_obj t in
     fun fields ->
       let r1, rest, ign1 = d fields in
-      match List.assoc_opt r1 cases with
+      let case_opt = match List.assoc_opt r1 cases with
+        | Some _ as c -> c
+        | None -> default in
+      match case_opt with
       | Some (Case {encoding; inj; _}) ->
         let r, rest, ign = destruct_obj encoding rest in
         let r2, rest, ign2 = inj r, rest, ign in
@@ -500,7 +510,7 @@ let merge_objs o1 o2 =
     | Ignore -> true
     | Union cases ->
       List.for_all (fun (Case {encoding= o; _}) -> is_obj o) cases
-    | Cond (k, cases) ->
+    | Cond (k, cases, _default) ->
       is_obj k
       && List.for_all (fun (_, Case {encoding= o; _}) -> is_obj o) cases
     | _ -> false in
@@ -517,11 +527,11 @@ let union = function
     (* FIXME: check mutual exclusion *)
     Union cases
 
-let cond k = function
+let cond ?default k = function
   | [] -> invalid_arg "Json_encoding.union2"
   | cases ->
     (* FIXME: check mutual exclusion *)
-    Cond (k, cases)
+    Cond (k, cases, default)
 
 let rec print_error ppf = function
   | Cannot_destruct ([], exn) -> print_error ppf exn

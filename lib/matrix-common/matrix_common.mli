@@ -749,6 +749,7 @@ module Events : sig
       | Room_key_request of Room_key_request.t
       | Forwarded_room_key of Forwarded_room_key.t
       | Dummy of unit
+      | Raw of Ezjsonm.value
 
     val get_type : t -> string
     val encoding : t encoding

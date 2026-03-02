@@ -209,8 +209,10 @@ struct
       Lwt.return @@ not @@ List.exists (Bool.equal false) checks
 
   (* Use older/replaced events once they are implemented *)
-  let get_room_prev_events (t : Common_routes.t) room_id =
-    let%lwt tree = Store.tree t.store in
+  let get_room_prev_events ?from_tree (t : Common_routes.t) room_id =
+    let%lwt tree = match from_tree with
+      | Some tr -> Lwt.return tr
+      | None -> Store.tree t.store in
     let%lwt json = Store.Tree.get tree ["rooms"; room_id; "head"] in
     let events_id =
       Ezjsonm.from_string json |> Json_encoding.(destruct (list string)) in

@@ -213,6 +213,50 @@ struct
           )
     )
 
+  (* UTF-8 validation middleware: reject invalid UTF-8 bodies with M_NOT_JSON *)
+  let validate_utf8 handler request =
+    let content_type =
+      match Dream.header request "Content-Type" with
+      | Some ct -> ct
+      | None -> "" in
+    (* Only validate JSON bodies *)
+    if Astring.String.is_prefix ~affix:"application/json" content_type
+       || content_type = "" then
+      let%lwt _request, body_promise = body request in
+      let%lwt body_str = body_promise in
+      if body_str = "" then handler request
+      else
+        let valid = ref true in
+        let len = String.length body_str in
+        let i = ref 0 in
+        while !i < len && !valid do
+          let b = Char.code body_str.[!i] in
+          if b land 0x80 = 0 then incr i
+          else if b land 0xE0 = 0xC0 then (
+            if !i + 1 >= len || (Char.code body_str.[!i + 1]) land 0xC0 <> 0x80 then
+              valid := false
+            else i := !i + 2)
+          else if b land 0xF0 = 0xE0 then (
+            if !i + 2 >= len
+               || (Char.code body_str.[!i + 1]) land 0xC0 <> 0x80
+               || (Char.code body_str.[!i + 2]) land 0xC0 <> 0x80 then
+              valid := false
+            else i := !i + 3)
+          else if b land 0xF8 = 0xF0 then (
+            if !i + 3 >= len
+               || (Char.code body_str.[!i + 1]) land 0xC0 <> 0x80
+               || (Char.code body_str.[!i + 2]) land 0xC0 <> 0x80
+               || (Char.code body_str.[!i + 3]) land 0xC0 <> 0x80 then
+              valid := false
+            else i := !i + 4)
+          else valid := false
+        done;
+        if not !valid then
+          Dream.json ~status:`Bad_Request
+            {|{"errcode": "M_NOT_JSON", "error": "Content not valid UTF-8"}|}
+        else handler request
+    else handler request
+
   module Rate_limit = struct
     let rate_limit_table = Hashtbl.create ~random:true 10
 
