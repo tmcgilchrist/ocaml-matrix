@@ -71,8 +71,15 @@ struct
         (* Support both full user_id and localpart-only login *)
         let raw_user = Identifier.User.get_user user in
         let user_id =
-          if String.length raw_user > 0 && raw_user.[0] = '@' then raw_user
-          else Identifiers.User_id.to_string raw_user t.server_name in
+          if String.length raw_user > 0 && raw_user.[0] = '@' then
+            (* Lowercase the localpart but preserve the server name *)
+            match String.index_opt raw_user ':' with
+            | Some colon_pos ->
+              let localpart = String.lowercase_ascii (String.sub raw_user 0 colon_pos) in
+              let server = String.sub raw_user colon_pos (String.length raw_user - colon_pos) in
+              localpart ^ server
+            | None -> String.lowercase_ascii raw_user
+          else Identifiers.User_id.to_string (String.lowercase_ascii raw_user) t.server_name in
         let%lwt pwd = Store.find t.store ["users"; user_id; "password"] in
         match pwd with
         | None ->
@@ -94,6 +101,7 @@ struct
               | None -> Uuidm.(v4_gen (Random.State.make_self_init ()) () |> to_string)
               | Some device -> device in
             let token = Uuidm.(v4_gen (Random.State.make_self_init ()) () |> to_string) in
+            Lwt_mutex.with_lock t.write_lock (fun () ->
             let%lwt tree = Store.tree t.store in
             (* If reusing a device, clean up old token *)
             let%lwt tree =
@@ -136,7 +144,7 @@ struct
                     (Irmin.Type.pp Store.write_error_t)
                     write_error);
               Dream.json ~status:`Internal_Server_Error
-                {|{"errcode": "M_UNKNOWN"}|}))
+                {|{"errcode": "M_UNKNOWN"}|})))
       | _ ->
         Dream.json ~status:`Bad_Request
           {|{"errcode": "M_UNKNOWN", "error": "Bad identifier type"}|})
@@ -157,6 +165,7 @@ struct
       | Some username, Some device -> (
         let%lwt token = Store.get t.store ["devices"; device; "token"] in
         (* remove the device data and the associated token *)
+        Lwt_mutex.with_lock t.write_lock (fun () ->
         let%lwt tree = Store.tree t.store in
         let%lwt tree =
           Store.Tree.remove tree ["users"; username; "devices"; device] in
@@ -173,7 +182,7 @@ struct
               m "Write error: %a"
                 (Irmin.Type.pp Store.write_error_t)
                 write_error);
-          Lwt.return_unit)
+          Lwt.return_unit))
       | _ -> Lwt.return_unit
       (* should never happen if is_logged middleware is used *) in
     let response =
@@ -320,6 +329,7 @@ struct
     match Dream.field request Middleware.logged_user with
     | None -> assert false
     | Some user_id ->
+    Lwt_mutex.with_lock t.write_lock (fun () ->
     (* Determine join_rules based on visibility and preset *)
     let is_public = match preset with
       | Some Room.Create.Request.Preset.Public -> true
@@ -486,7 +496,7 @@ struct
     | Error write_error ->
       Dream.error (fun m ->
           m "Write error: %a" (Irmin.Type.pp Store.write_error_t) write_error);
-      Dream.json ~status:`Internal_Server_Error {|{"errcode": "M_UNKNOWN"}|}
+      Dream.json ~status:`Internal_Server_Error {|{"errcode": "M_UNKNOWN"}|})
 
   (* Note:
      - Work on the event decoding
@@ -587,6 +597,7 @@ struct
               let state_key = Dream.param request "state_key" in
               state_key, ["rooms"; room_id; "state"; event_type; state_key]
             else "", ["rooms"; room_id; "state"; event_type] in
+          Lwt_mutex.with_lock t.write_lock (fun () ->
           let%lwt tree = Store.tree t.store in
           let%lwt state_tree =
             Store.Tree.get_tree tree ["rooms"; room_id; "state"] in
@@ -640,7 +651,7 @@ struct
                   (Irmin.Type.pp Store.write_error_t)
                   write_error);
             Dream.json ~status:`Internal_Server_Error
-              {|{"errcode": "M_UNKNOWN"}|})
+              {|{"errcode": "M_UNKNOWN"}|}))
         else
           Dream.json ~status:`Unauthorized
             {|{"errcode": "M_FORBIDDEN", "error": "Not a room user"}|}
@@ -670,6 +681,7 @@ struct
           else
             let json = Ezjsonm.value_from_string body in
             Events.Event_content.Raw json in
+        Lwt_mutex.with_lock t.write_lock (fun () ->
         let%lwt tree = Store.tree t.store in
         let%lwt state_tree =
           Store.Tree.get_tree tree ["rooms"; room_id; "state"] in
@@ -720,7 +732,7 @@ struct
               m "Write error: %a"
                 (Irmin.Type.pp Store.write_error_t)
                 write_error);
-          Dream.json ~status:`Internal_Server_Error {|{"errcode": "M_UNKNOWN"}|})
+          Dream.json ~status:`Internal_Server_Error {|{"errcode": "M_UNKNOWN"}|}))
       else
         Dream.json ~status:`Unauthorized
           {|{"errcode": "M_FORBIDDEN", "error": "Not a room user"}|}
@@ -731,6 +743,7 @@ struct
      a clean error than a simple raise. Or maybe a 5XX would be more appropriate *)
 
   let join_room t request =
+    try%lwt
     let%lwt request, body = Middleware.body request in
     let%lwt _body = body in
     let room_id_or_alias = Dream.param request "room_id_or_alias" in
@@ -775,7 +788,8 @@ struct
           if not can_join && not is_invited then
             Dream.json ~status:`Forbidden
               {|{"errcode": "M_FORBIDDEN", "error": "You are not invited to this room"}|}
-          else (
+          else
+            Lwt_mutex.with_lock t.write_lock (fun () ->
             let%lwt tree = Store.tree t.store in
             let%lwt tree, _event, _eid =
               make_membership_event t tree room_id user_id user_id
@@ -791,8 +805,12 @@ struct
               Dream.error (fun m ->
                 m "Write error: %a" (Irmin.Type.pp Store.write_error_t) we);
               Dream.json ~status:`Internal_Server_Error {|{"errcode": "M_UNKNOWN"}|})
+    with exn ->
+      Dream.json ~status:`Internal_Server_Error
+        (Fmt.str {|{"errcode": "M_UNKNOWN", "error": "%s"}|} (Printexc.to_string exn))
 
   let join_room_by_id t request =
+    try%lwt
     let%lwt request, body = Middleware.body request in
     let%lwt _body = body in
     let room_id = Dream.param request "room_id" in
@@ -822,7 +840,8 @@ struct
         if not can_join && not is_invited then
           Dream.json ~status:`Forbidden
             {|{"errcode": "M_FORBIDDEN", "error": "You are not invited to this room"}|}
-        else (
+        else
+          Lwt_mutex.with_lock t.write_lock (fun () ->
           let%lwt tree = Store.tree t.store in
           let%lwt tree, _event, _eid =
             make_membership_event t tree room_id user_id user_id
@@ -838,12 +857,17 @@ struct
             Dream.error (fun m ->
               m "Write error: %a" (Irmin.Type.pp Store.write_error_t) we);
             Dream.json ~status:`Internal_Server_Error {|{"errcode": "M_UNKNOWN"}|})
+    with exn ->
+      Dream.json ~status:`Internal_Server_Error
+        (Fmt.str {|{"errcode": "M_UNKNOWN", "error": "%s"}|} (Printexc.to_string exn))
 
   let leave_room t request =
+    try%lwt
     let room_id = Dream.param request "room_id" in
     match Dream.field request Middleware.logged_user with
     | None -> assert false
     | Some user_id ->
+      Lwt_mutex.with_lock t.write_lock (fun () ->
       let%lwt tree = Store.tree t.store in
       let%lwt tree, _event, _eid =
         make_membership_event t tree room_id user_id user_id
@@ -858,7 +882,10 @@ struct
       | Error we ->
         Dream.error (fun m ->
           m "Write error: %a" (Irmin.Type.pp Store.write_error_t) we);
-        Dream.json ~status:`Internal_Server_Error {|{"errcode": "M_UNKNOWN"}|}
+        Dream.json ~status:`Internal_Server_Error {|{"errcode": "M_UNKNOWN"}|})
+    with exn ->
+      Dream.json ~status:`Internal_Server_Error
+        (Fmt.str {|{"errcode": "M_UNKNOWN", "error": "%s"}|} (Printexc.to_string exn))
 
   let forget_room t request =
     let room_id = Dream.param request "room_id" in
@@ -871,6 +898,7 @@ struct
         Dream.json ~status:`Bad_Request
           {|{"errcode": "M_UNKNOWN", "error": "Cannot forget a room you are still in. Leave first."}|}
       | _ ->
+        Lwt_mutex.with_lock t.write_lock (fun () ->
         let%lwt tree = Store.tree t.store in
         let%lwt tree = Store.Tree.remove tree ["users"; user_id; "rooms"; room_id] in
         let%lwt return =
@@ -881,7 +909,7 @@ struct
         | Error we ->
           Dream.error (fun m ->
             m "Write error: %a" (Irmin.Type.pp Store.write_error_t) we);
-          Dream.json ~status:`Internal_Server_Error {|{"errcode": "M_UNKNOWN"}|}
+          Dream.json ~status:`Internal_Server_Error {|{"errcode": "M_UNKNOWN"}|})
 
   let invite_to_room t request =
     try%lwt
@@ -895,6 +923,7 @@ struct
     match Dream.field request Middleware.logged_user with
     | None -> assert false
     | Some user_id ->
+      Lwt_mutex.with_lock t.write_lock (fun () ->
       let%lwt tree = Store.tree t.store in
       let%lwt tree, _event, _eid =
         make_membership_event t tree room_id user_id target
@@ -909,7 +938,7 @@ struct
       | Error we ->
         Dream.error (fun m ->
           m "Write error: %a" (Irmin.Type.pp Store.write_error_t) we);
-        Dream.json ~status:`Internal_Server_Error {|{"errcode": "M_UNKNOWN"}|}
+        Dream.json ~status:`Internal_Server_Error {|{"errcode": "M_UNKNOWN"}|})
     with exn ->
       Dream.json ~status:`Internal_Server_Error
         (Fmt.str {|{"errcode": "M_UNKNOWN", "error": "%s"}|} (Printexc.to_string exn))
@@ -926,6 +955,7 @@ struct
     match Dream.field request Middleware.logged_user with
     | None -> assert false
     | Some user_id ->
+      Lwt_mutex.with_lock t.write_lock (fun () ->
       let%lwt tree = Store.tree t.store in
       let%lwt tree, _event, _eid =
         make_membership_event t tree room_id user_id target
@@ -940,7 +970,7 @@ struct
       | Error we ->
         Dream.error (fun m ->
           m "Write error: %a" (Irmin.Type.pp Store.write_error_t) we);
-        Dream.json ~status:`Internal_Server_Error {|{"errcode": "M_UNKNOWN"}|}
+        Dream.json ~status:`Internal_Server_Error {|{"errcode": "M_UNKNOWN"}|})
     with exn ->
       Dream.json ~status:`Internal_Server_Error
         (Fmt.str {|{"errcode": "M_UNKNOWN", "error": "%s"}|} (Printexc.to_string exn))
@@ -957,6 +987,7 @@ struct
     match Dream.field request Middleware.logged_user with
     | None -> assert false
     | Some user_id ->
+      Lwt_mutex.with_lock t.write_lock (fun () ->
       let%lwt tree = Store.tree t.store in
       let%lwt tree, _event, _eid =
         make_membership_event t tree room_id user_id target
@@ -971,7 +1002,7 @@ struct
       | Error we ->
         Dream.error (fun m ->
           m "Write error: %a" (Irmin.Type.pp Store.write_error_t) we);
-        Dream.json ~status:`Internal_Server_Error {|{"errcode": "M_UNKNOWN"}|}
+        Dream.json ~status:`Internal_Server_Error {|{"errcode": "M_UNKNOWN"}|})
     with exn ->
       Dream.json ~status:`Internal_Server_Error
         (Fmt.str {|{"errcode": "M_UNKNOWN", "error": "%s"}|} (Printexc.to_string exn))
@@ -987,6 +1018,7 @@ struct
     match Dream.field request Middleware.logged_user with
     | None -> assert false
     | Some user_id ->
+      Lwt_mutex.with_lock t.write_lock (fun () ->
       let%lwt tree = Store.tree t.store in
       let%lwt tree, _event, _eid =
         make_membership_event t tree room_id user_id target
@@ -1001,7 +1033,7 @@ struct
       | Error we ->
         Dream.error (fun m ->
           m "Write error: %a" (Irmin.Type.pp Store.write_error_t) we);
-        Dream.json ~status:`Internal_Server_Error {|{"errcode": "M_UNKNOWN"}|}
+        Dream.json ~status:`Internal_Server_Error {|{"errcode": "M_UNKNOWN"}|})
 
   let create_alias t request =
     let%lwt request, body = Middleware.body request in
@@ -1017,6 +1049,7 @@ struct
       Dream.json ~status:`Conflict
         {|{"errcode": "M_UNKNOWN", "error": "Room alias already exists"}|}
     | None ->
+      Lwt_mutex.with_lock t.write_lock (fun () ->
       let%lwt tree = Store.tree t.store in
       let%lwt tree = Store.Tree.add tree ["aliases"; room_alias] room_id in
       let%lwt return =
@@ -1025,7 +1058,7 @@ struct
       match return with
       | Ok () -> Dream.json {|{}|}
       | Error _we ->
-        Dream.json ~status:`Internal_Server_Error {|{"errcode": "M_UNKNOWN"}|}
+        Dream.json ~status:`Internal_Server_Error {|{"errcode": "M_UNKNOWN"}|})
 
   let delete_alias t request =
     let alias = Dream.param request "alias" in
@@ -1036,6 +1069,7 @@ struct
       Dream.json ~status:`Not_Found
         {|{"errcode": "M_NOT_FOUND", "error": "Room alias not found"}|}
     | Some _ ->
+      Lwt_mutex.with_lock t.write_lock (fun () ->
       let%lwt tree = Store.tree t.store in
       let%lwt tree = Store.Tree.remove tree ["aliases"; room_alias] in
       let%lwt return =
@@ -1044,7 +1078,7 @@ struct
       match return with
       | Ok () -> Dream.json {|{}|}
       | Error _we ->
-        Dream.json ~status:`Internal_Server_Error {|{"errcode": "M_UNKNOWN"}|}
+        Dream.json ~status:`Internal_Server_Error {|{"errcode": "M_UNKNOWN"}|})
 
   let get_room_aliases t request =
     let room_id = Dream.param request "room_id" in
@@ -1203,6 +1237,7 @@ struct
     let req = Json_encoding.destruct Profile.Display_name.Set.Request.encoding
       (Ezjsonm.value_from_string body) in
     let displayname = Profile.Display_name.Set.Request.get_displayname req in
+    Lwt_mutex.with_lock t.write_lock (fun () ->
     let%lwt tree = Store.tree t.store in
     let%lwt tree = match displayname with
       | Some dn -> Store.Tree.add tree ["users"; user_id_param; "displayname"] dn
@@ -1212,7 +1247,7 @@ struct
         t.store [] tree in
     match return with
     | Ok () -> Dream.json {|{}|}
-    | Error _ -> Dream.json ~status:`Internal_Server_Error {|{"errcode": "M_UNKNOWN"}|}
+    | Error _ -> Dream.json ~status:`Internal_Server_Error {|{"errcode": "M_UNKNOWN"}|})
 
   let get_avatar_url t request =
     let user_id_param = Dream.param request "user_id" in
@@ -1229,6 +1264,7 @@ struct
     let req = Json_encoding.destruct Profile.Avatar_url.Set.Request.encoding
       (Ezjsonm.value_from_string body) in
     let avatar_url = Profile.Avatar_url.Set.Request.get_avatar_url req in
+    Lwt_mutex.with_lock t.write_lock (fun () ->
     let%lwt tree = Store.tree t.store in
     let%lwt tree = match avatar_url with
       | Some av -> Store.Tree.add tree ["users"; user_id_param; "avatar_url"] av
@@ -1238,7 +1274,7 @@ struct
         t.store [] tree in
     match return with
     | Ok () -> Dream.json {|{}|}
-    | Error _ -> Dream.json ~status:`Internal_Server_Error {|{"errcode": "M_UNKNOWN"}|}
+    | Error _ -> Dream.json ~status:`Internal_Server_Error {|{"errcode": "M_UNKNOWN"}|})
 
   let get_profile t request =
     let user_id_param = Dream.param request "user_id" in
@@ -1289,6 +1325,7 @@ struct
     let req = Json_encoding.destruct Devices.Put.Request.encoding
       (Ezjsonm.value_from_string body) in
     let display_name = Devices.Put.Request.get_display_name req in
+    Lwt_mutex.with_lock t.write_lock (fun () ->
     let%lwt tree = Store.tree t.store in
     let%lwt tree = match display_name with
       | Some dn -> Store.Tree.add tree ["devices"; device_id; "display_name"] dn
@@ -1298,7 +1335,7 @@ struct
         t.store [] tree in
     match return with
     | Ok () -> Dream.json {|{}|}
-    | Error _ -> Dream.json ~status:`Internal_Server_Error {|{"errcode": "M_UNKNOWN"}|}
+    | Error _ -> Dream.json ~status:`Internal_Server_Error {|{"errcode": "M_UNKNOWN"}|})
 
   let delete_device t request =
     let%lwt request, body = Middleware.body request in
@@ -1307,6 +1344,7 @@ struct
     match Dream.field request Middleware.logged_user with
     | None -> assert false
     | Some user_id ->
+      Lwt_mutex.with_lock t.write_lock (fun () ->
       let%lwt tree = Store.tree t.store in
       let%lwt token = Store.Tree.find tree ["devices"; device_id; "token"] in
       let%lwt tree = match token with
@@ -1319,12 +1357,13 @@ struct
           t.store [] tree in
       match return with
       | Ok () -> Dream.json {|{}|}
-      | Error _ -> Dream.json ~status:`Internal_Server_Error {|{"errcode": "M_UNKNOWN"}|}
+      | Error _ -> Dream.json ~status:`Internal_Server_Error {|{"errcode": "M_UNKNOWN"}|})
 
   let logout_all t request =
     match Dream.field request Middleware.logged_user with
     | None -> assert false
     | Some user_id ->
+      Lwt_mutex.with_lock t.write_lock (fun () ->
       let%lwt tree = Store.tree t.store in
       let%lwt device_entries = Store.Tree.list tree ["users"; user_id; "devices"] in
       let%lwt tree = Lwt_list.fold_left_s (fun tree (device_id, _) ->
@@ -1340,7 +1379,7 @@ struct
           t.store [] tree in
       match return with
       | Ok () -> Dream.json {|{}|}
-      | Error _ -> Dream.json ~status:`Internal_Server_Error {|{"errcode": "M_UNKNOWN"}|}
+      | Error _ -> Dream.json ~status:`Internal_Server_Error {|{"errcode": "M_UNKNOWN"}|})
 
   (* Account data endpoints *)
   let put_account_data t request =
@@ -1349,10 +1388,11 @@ struct
     let user_id_param = Dream.param request "user_id" in
     let data_type = Dream.param request "type" in
     let _ = user_id_param in
-    let%lwt tree = Store.tree t.store in
     match Dream.field request Middleware.logged_user with
     | None -> assert false
     | Some user_id ->
+      Lwt_mutex.with_lock t.write_lock (fun () ->
+      let%lwt tree = Store.tree t.store in
       let%lwt tree = Store.Tree.add tree
         ["users"; user_id; "account_data"; data_type] body in
       let%lwt return =
@@ -1360,7 +1400,7 @@ struct
           t.store [] tree in
       match return with
       | Ok () -> Dream.json {|{}|}
-      | Error _ -> Dream.json ~status:`Internal_Server_Error {|{"errcode": "M_UNKNOWN"}|}
+      | Error _ -> Dream.json ~status:`Internal_Server_Error {|{"errcode": "M_UNKNOWN"}|})
 
   let get_account_data t request =
     let user_id_param = Dream.param request "user_id" in
@@ -1382,10 +1422,11 @@ struct
     let _user_id_param = Dream.param request "user_id" in
     let room_id = Dream.param request "room_id" in
     let data_type = Dream.param request "type" in
-    let%lwt tree = Store.tree t.store in
     match Dream.field request Middleware.logged_user with
     | None -> assert false
     | Some user_id ->
+      Lwt_mutex.with_lock t.write_lock (fun () ->
+      let%lwt tree = Store.tree t.store in
       let%lwt tree = Store.Tree.add tree
         ["users"; user_id; "room_account_data"; room_id; data_type] body in
       let%lwt return =
@@ -1393,7 +1434,7 @@ struct
           t.store [] tree in
       match return with
       | Ok () -> Dream.json {|{}|}
-      | Error _ -> Dream.json ~status:`Internal_Server_Error {|{"errcode": "M_UNKNOWN"}|}
+      | Error _ -> Dream.json ~status:`Internal_Server_Error {|{"errcode": "M_UNKNOWN"}|})
 
   let get_room_account_data t request =
     let _user_id_param = Dream.param request "user_id" in
@@ -1415,10 +1456,11 @@ struct
     let%lwt request, body = Middleware.body request in
     let%lwt body = body in
     let _user_id_param = Dream.param request "user_id" in
-    let%lwt tree = Store.tree t.store in
     match Dream.field request Middleware.logged_user with
     | None -> assert false
     | Some user_id ->
+      Lwt_mutex.with_lock t.write_lock (fun () ->
+      let%lwt tree = Store.tree t.store in
       let%lwt tree = Store.Tree.add tree
         ["users"; user_id; "presence"] body in
       let%lwt return =
@@ -1426,7 +1468,7 @@ struct
           t.store [] tree in
       match return with
       | Ok () -> Dream.json {|{}|}
-      | Error _ -> Dream.json ~status:`Internal_Server_Error {|{"errcode": "M_UNKNOWN"}|}
+      | Error _ -> Dream.json ~status:`Internal_Server_Error {|{"errcode": "M_UNKNOWN"}|})
 
   let get_presence t request =
     let user_id_param = Dream.param request "user_id" in
@@ -1463,6 +1505,7 @@ struct
          let salt = Uuidm.(v4_gen gen () |> to_string) in
          let digest = Digestif.BLAKE2B.hmac_string ~key:salt new_password in
          let hashed = Digestif.BLAKE2B.to_hex digest in
+         Lwt_mutex.with_lock t.write_lock (fun () ->
          let%lwt tree = Store.tree t.store in
          let%lwt tree = Store.Tree.add tree ["users"; user_id; "password"] hashed in
          let%lwt tree = Store.Tree.add tree ["users"; user_id; "salt"] salt in
@@ -1487,7 +1530,7 @@ struct
              t.store [] tree in
          match return with
          | Ok () -> Dream.json {|{}|}
-         | Error _ -> Dream.json ~status:`Internal_Server_Error {|{"errcode": "M_UNKNOWN"}|})
+         | Error _ -> Dream.json ~status:`Internal_Server_Error {|{"errcode": "M_UNKNOWN"}|}))
 
   (* Account deactivation *)
   let deactivate_account t request =
@@ -1506,6 +1549,7 @@ struct
          Dream.json ~status:`Unauthorized
            (Fmt.str {|{"flows": [{"stages": ["m.login.dummy"]}], "params": {}, "session": "%s"}|} session)
        | Some _ ->
+         Lwt_mutex.with_lock t.write_lock (fun () ->
          let%lwt tree = Store.tree t.store in
          (* Remove all devices and tokens *)
          let%lwt device_entries = Store.Tree.list tree ["users"; user_id; "devices"] in
@@ -1524,7 +1568,7 @@ struct
              t.store [] tree in
          match return with
          | Ok () -> Dream.json {|{"id_server_unbind_result": "no-support"}|}
-         | Error _ -> Dream.json ~status:`Internal_Server_Error {|{"errcode": "M_UNKNOWN"}|})
+         | Error _ -> Dream.json ~status:`Internal_Server_Error {|{"errcode": "M_UNKNOWN"}|}))
 
   (* Whoami *)
   let whoami _t request =
@@ -1624,6 +1668,7 @@ struct
         let inhibit_login =
           try Ezjsonm.get_bool (Ezjsonm.find json ["inhibit_login"])
           with _ -> false in
+        Lwt_mutex.with_lock t.write_lock (fun () ->
         let%lwt tree = Store.tree t.store in
         let%lwt tree =
           Store.Tree.add tree ["users"; user_id; "username"] user_id in
@@ -1667,7 +1712,7 @@ struct
                 (Irmin.Type.pp Store.write_error_t)
                 write_error);
           Dream.json ~status:`Internal_Server_Error
-            {|{"errcode": "M_UNKNOWN"}|})))
+            {|{"errcode": "M_UNKNOWN"}|}))))
     | Some _ ->
       Dream.json ~status:`Bad_Request
         {|{"errcode": "M_UNKNOWN", "error": "Unsupported auth type"}|}
@@ -1898,6 +1943,7 @@ struct
     | None -> assert false
     | Some _user_id ->
       let media_id = Uuidm.(v4_gen (Random.State.make_self_init ()) () |> to_string) in
+      Lwt_mutex.with_lock t.write_lock (fun () ->
       let%lwt tree = Store.tree t.store in
       let%lwt tree = Store.Tree.add tree ["media"; media_id; "content"] body in
       let%lwt tree = Store.Tree.add tree ["media"; media_id; "content_type"] content_type in
@@ -1915,7 +1961,7 @@ struct
           |> Ezjsonm.value_to_string in
         Dream.json response
       | Error _ ->
-        Dream.json ~status:`Internal_Server_Error {|{"errcode": "M_UNKNOWN"}|}
+        Dream.json ~status:`Internal_Server_Error {|{"errcode": "M_UNKNOWN"}|})
 
   let media_download t request =
     let server_name = Dream.param request "server_name" in
@@ -1945,10 +1991,13 @@ struct
     Dream.json {|{"m.upload.size": 10485760}|}
 
   let router (t : Common_routes.t) =
+    let login_middleware =
+      if t.disable_rate_limit then []
+      else [fun handler request -> Middleware.Rate_limit.rate_limited handler request] in
     let versioned_routes =
       [
         Dream.scope ""
-          [Middleware.Rate_limit.rate_limited]
+          login_middleware
           [Dream.post "/login" (login t)];
         Dream.get "/login" login_get;
         Dream.get "/directory/room/:alias" (resolve_alias t);

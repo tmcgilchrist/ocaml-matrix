@@ -166,6 +166,7 @@ let main
     tls_cert
     tls_key
     ca_cert
+    disable_rate_limit
     () =
   let priv_key, pub_key = read_key key_path in
   let tls_cfg =
@@ -181,7 +182,9 @@ let main
      let%lwt repo = Store.Store.Repo.v config in
      let%lwt store = Store.Store.main repo in
      let info =
-       Common_routes.{server_name; key_name; priv_key; pub_key; ctx; store}
+       Common_routes.{server_name; key_name; priv_key; pub_key; ctx; store;
+                      write_lock = Lwt_mutex.create ();
+                      disable_rate_limit}
      in
      Lwt.join
        [
@@ -256,6 +259,13 @@ let ca_cert =
     & info ["ca-cert"] ~docv:"FILE"
         ~doc:"path to an additional PEM-encoded CA certificate to trust for outgoing federation")
 
+let disable_rate_limit =
+  Arg.(
+    value
+    & flag
+    & info ["no-rate-limit"]
+        ~doc:"disable rate limiting (useful for integration tests)")
+
 let () =
   let info =
     let doc = "poc of a matrix server" in
@@ -274,4 +284,5 @@ let () =
             $ tls_cert
             $ tls_key
             $ ca_cert
+            $ disable_rate_limit
             $ Term.(const setup $ Logs_cli.level ())))

@@ -34,4 +34,4 @@ if [ -f /complement/ca/ca.crt ]; then
                 --tls-key /var/lib/matrix-server/server.key \
                 --ca-cert /complement/ca/ca.crt"
 fi
-exec matrix-ci-server-bin "$SERVER_NAME" "foo,/var/lib/matrix-server/key" $EXTRA_ARGS
+exec matrix-ci-server-bin "$SERVER_NAME" "foo,/var/lib/matrix-server/key" --no-rate-limit $EXTRA_ARGS
