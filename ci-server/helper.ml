@@ -22,8 +22,10 @@ struct
       | Member member -> (
         match Events.Event_content.Member.get_membership member with
         | Join -> Lwt.return true
+        | Invite -> Lwt.return false
         | Leave -> Lwt.return false
-        | _ -> assert false)
+        | Ban -> Lwt.return false
+        | Knock -> Lwt.return false)
       | _ -> assert false)
 
   let time () = Unix.time () |> Float.to_int |> ( * ) 1000

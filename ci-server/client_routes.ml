@@ -2001,6 +2001,9 @@ struct
           [Dream.post "/login" (login t)];
         Dream.get "/login" login_get;
         Dream.get "/directory/room/:alias" (resolve_alias t);
+        Dream.get "/profile/:user_id" (get_profile t);
+        Dream.get "/profile/:user_id/displayname" (get_displayname t);
+        Dream.get "/profile/:user_id/avatar_url" (get_avatar_url t);
         Dream.post "/register" (register t);
         Dream.get "/register/available" (register_available t);
         Dream.scope ""
@@ -2038,10 +2041,7 @@ struct
             Dream.get "/rooms/:room_id/members" (get_room_members t);
             Dream.get "/joined_rooms" (get_joined_rooms t);
             (* Profile *)
-            Dream.get "/profile/:user_id" (get_profile t);
-            Dream.get "/profile/:user_id/displayname" (get_displayname t);
             Dream.put "/profile/:user_id/displayname" (set_displayname t);
-            Dream.get "/profile/:user_id/avatar_url" (get_avatar_url t);
             Dream.put "/profile/:user_id/avatar_url" (set_avatar_url t);
             (* Devices *)
             Dream.get "/devices" (get_devices t);
