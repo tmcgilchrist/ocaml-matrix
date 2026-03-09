@@ -386,22 +386,32 @@ struct
     (* 3. m.room.power_levels *)
     let event_content =
       Events.Event_content.Power_levels
-        (match Request.get_power_level_content_override create_room with
+        (let open Events.Event_content.Power_levels in
+        match Request.get_power_level_content_override create_room with
         | None ->
-          Events.Event_content.Power_levels.make
+          make
+            ?ban:(Some 50) ?kick:(Some 50) ?redact:(Some 50)
+            ?events:(Some []) ?events_default:(Some 0)
+            ?state_default:(Some 50) ?invite:(Some 0)
+            ?notifications:(Some (Notifications.make ~room:50 ()))
             ?users:(Some [user_id, 100])
             ?users_default:(Some 0) ()
-        | Some power_level ->
-          let user_default =
-            match Events.Event_content.Power_levels.get_users_default power_level with
-            | Some _ as ud -> ud
-            | None -> Some 0 in
-          let users =
-            match Events.Event_content.Power_levels.get_users power_level with
-            | Some _ as u -> u
-            | None -> Some [user_id, 100] in
-          let power_level = Events.Event_content.Power_levels.set_users_default power_level user_default in
-          Events.Event_content.Power_levels.set_users power_level users) in
+        | Some pl ->
+          let default_if_none getter setter default v =
+            match getter v with Some _ -> v | None -> setter v (Some default) in
+          let pl = default_if_none get_users set_users [user_id, 100] pl in
+          let pl = default_if_none get_users_default set_users_default 0 pl in
+          let pl = default_if_none get_ban set_ban 50 pl in
+          let pl = default_if_none get_kick set_kick 50 pl in
+          let pl = default_if_none get_redact set_redact 50 pl in
+          let pl = default_if_none get_events set_events [] pl in
+          let pl = default_if_none get_events_default set_events_default 0 pl in
+          let pl = default_if_none get_state_default set_state_default 50 pl in
+          let pl = default_if_none get_invite set_invite 0 pl in
+          let pl = match get_notifications pl with
+            | Some _ -> pl
+            | None -> set_notifications pl (Some (Notifications.make ~room:50 ())) in
+          pl) in
     let%lwt tree, power_hash, _eid, depth =
       emit_room_event t tree room_id user_id auth_events [member_hash] depth event_content "" in
     let auth_events = [create_hash; member_hash; power_hash] in
@@ -424,15 +434,7 @@ struct
         let%lwt tree, _h, eid, depth =
           emit_room_event t tree room_id user_id auth_events ["$" ^ last_eid] depth event_content "" in
         Lwt.return (tree, eid, depth)
-      | None ->
-        (* If there's an alias, use it as name *)
-        (match alias with
-        | Some a ->
-          let event_content = Events.Event_content.Name (Events.Event_content.Name.make ~name:a ()) in
-          let%lwt tree, _h, eid, depth =
-            emit_room_event t tree room_id user_id auth_events ["$" ^ last_eid] depth event_content "" in
-          Lwt.return (tree, eid, depth)
-        | None -> Lwt.return (tree, last_eid, depth)) in
+      | None -> Lwt.return (tree, last_eid, depth) in
     (* 7. m.room.topic (if provided) *)
     let%lwt tree, last_eid, depth = match Request.get_topic create_room with
       | Some topic ->
@@ -463,6 +465,9 @@ struct
             emit_room_event t tree room_id user_id auth_events ["$" ^ prev_eid] d event_content sk in
           Lwt.return (tree, eid, d)
         ) (tree, last_eid, depth) initial_events in
+    (* Write head before invite processing so make_membership_event can read it *)
+    let json = Json_encoding.(construct (list string) [last_eid]) |> Ezjsonm.value_to_string in
+    let%lwt tree = Store.Tree.add tree ["rooms"; room_id; "head"] json in
     (* 10. Process invite list *)
     let%lwt tree, last_eid, _depth = match Request.get_invite create_room with
       | None | Some [] -> Lwt.return (tree, last_eid, depth)
@@ -482,6 +487,11 @@ struct
     let%lwt tree = match alias with
       | Some a -> Store.Tree.add tree ["aliases"; a] room_id
       | None -> Lwt.return tree in
+    (* Store directory visibility *)
+    let%lwt tree = match visibility with
+      | Some Room.Visibility.Public ->
+        Store.Tree.add tree ["rooms"; room_id; "directory_visibility"] "public"
+      | _ -> Lwt.return tree in
     (* Track room membership for user *)
     let%lwt tree = Store.Tree.add tree ["users"; user_id; "rooms"; room_id] "join" in
     (* Save *)
@@ -1990,6 +2000,237 @@ struct
   let media_config _request =
     Dream.json {|{"m.upload.size": 10485760}|}
 
+  (* Public rooms directory *)
+  let get_public_rooms t _request =
+    let open Room_listing.Get_public_rooms in
+    let%lwt tree = Store.tree t.store in
+    let%lwt rooms = Store.Tree.list tree ["rooms"] in
+    let%lwt public_rooms =
+      Lwt_list.filter_map_p
+        (fun (room_id, room_tree) ->
+          let%lwt vis = Store.Tree.find room_tree ["directory_visibility"] in
+          if vis <> Some "public" then Lwt.return_none
+          else
+            let%lwt canonical_alias =
+              let%lwt event_id =
+                Store.Tree.find room_tree ["state"; "m.room.canonical_alias"] in
+              match event_id with
+              | None -> Lwt.return_none
+              | Some event_id -> (
+                let%lwt json = Store.Tree.get tree ["events"; event_id] in
+                let event =
+                  Json_encoding.destruct Events.State_event.encoding
+                    (Ezjsonm.value_from_string json) in
+                match Events.State_event.get_event_content event with
+                | Canonical_alias canonical_alias ->
+                  Lwt.return
+                    (Option.join
+                    @@ Events.Event_content.Canonical_alias.get_alias
+                         canonical_alias)
+                | _ -> Lwt.return_none) in
+            let%lwt name =
+              let%lwt event_id =
+                Store.Tree.find room_tree ["state"; "m.room.name"] in
+              match event_id with
+              | None -> Lwt.return_none
+              | Some event_id -> (
+                let%lwt json = Store.Tree.get tree ["events"; event_id] in
+                let event =
+                  Json_encoding.destruct Events.State_event.encoding
+                    (Ezjsonm.value_from_string json) in
+                match Events.State_event.get_event_content event with
+                | Name name ->
+                  Lwt.return_some (Events.Event_content.Name.get_name name)
+                | _ -> Lwt.return_none) in
+            let%lwt num_joined_members =
+              let%lwt members =
+                Store.Tree.list room_tree ["state"; "m.room.member"] in
+              let f n (_, member_tree) =
+                let%lwt event_id = Store.Tree.get member_tree [] in
+                let%lwt json = Store.Tree.get tree ["events"; event_id] in
+                let event =
+                  Json_encoding.destruct Events.State_event.encoding
+                    (Ezjsonm.value_from_string json) in
+                match Events.State_event.get_event_content event with
+                | Member member ->
+                  if
+                    Events.Event_content.Member.get_membership member
+                    = Events.Event_content.Membership.Join
+                  then Lwt.return (n + 1)
+                  else Lwt.return n
+                | _ -> Lwt.return n in
+              Lwt_list.fold_left_s f 0 members in
+            let%lwt topic =
+              let%lwt event_id =
+                Store.Tree.find room_tree ["state"; "m.room.topic"] in
+              match event_id with
+              | None -> Lwt.return_none
+              | Some event_id -> (
+                let%lwt json = Store.Tree.get tree ["events"; event_id] in
+                let event =
+                  Json_encoding.destruct Events.State_event.encoding
+                    (Ezjsonm.value_from_string json) in
+                match Events.State_event.get_event_content event with
+                | Topic topic ->
+                  Lwt.return_some (Events.Event_content.Topic.get_topic topic)
+                | _ -> Lwt.return_none) in
+            let%lwt avatar_url =
+              let%lwt event_id =
+                Store.Tree.find room_tree ["state"; "m.room.avatar"] in
+              match event_id with
+              | None -> Lwt.return_none
+              | Some event_id -> (
+                let%lwt json = Store.Tree.get tree ["events"; event_id] in
+                let event =
+                  Json_encoding.destruct Events.State_event.encoding
+                    (Ezjsonm.value_from_string json) in
+                match Events.State_event.get_event_content event with
+                | Avatar avatar ->
+                  Lwt.return_some (Events.Event_content.Avatar.get_url avatar)
+                | _ -> Lwt.return_none) in
+            let room =
+              Response.Public_rooms_chunk.make ~aliases:[] ?canonical_alias
+                ?name ~num_joined_members ~room_id ?topic ~world_readable:false
+                ~guest_can_join:false ?avatar_url ~federate:false () in
+            Lwt.return_some room)
+        rooms in
+    let response =
+      Response.make ~chunk:public_rooms
+        ~total_room_count_estimate:(List.length public_rooms) ()
+      |> Json_encoding.construct Response.encoding
+      |> Ezjsonm.value_to_string in
+    Dream.json response
+
+  let post_public_rooms t request =
+    let open Room_listing.Filter_public_rooms in
+    let%lwt _request, body = Middleware.body request in
+    let%lwt _body = body in
+    let open Response in
+    let%lwt tree = Store.tree t.store in
+    let%lwt rooms = Store.Tree.list tree ["rooms"] in
+    let%lwt public_rooms =
+      Lwt_list.filter_map_p
+        (fun (room_id, room_tree) ->
+          let%lwt vis = Store.Tree.find room_tree ["directory_visibility"] in
+          if vis <> Some "public" then Lwt.return_none
+          else
+            let%lwt canonical_alias =
+              let%lwt event_id =
+                Store.Tree.find room_tree ["state"; "m.room.canonical_alias"] in
+              match event_id with
+              | None -> Lwt.return_none
+              | Some event_id -> (
+                let%lwt json = Store.Tree.get tree ["events"; event_id] in
+                let event =
+                  Json_encoding.destruct Events.State_event.encoding
+                    (Ezjsonm.value_from_string json) in
+                match Events.State_event.get_event_content event with
+                | Canonical_alias canonical_alias ->
+                  Lwt.return
+                    (Option.join
+                    @@ Events.Event_content.Canonical_alias.get_alias
+                         canonical_alias)
+                | _ -> Lwt.return_none) in
+            let%lwt name =
+              let%lwt event_id =
+                Store.Tree.find room_tree ["state"; "m.room.name"] in
+              match event_id with
+              | None -> Lwt.return_none
+              | Some event_id -> (
+                let%lwt json = Store.Tree.get tree ["events"; event_id] in
+                let event =
+                  Json_encoding.destruct Events.State_event.encoding
+                    (Ezjsonm.value_from_string json) in
+                match Events.State_event.get_event_content event with
+                | Name name ->
+                  Lwt.return_some (Events.Event_content.Name.get_name name)
+                | _ -> Lwt.return_none) in
+            let%lwt num_joined_members =
+              let%lwt members =
+                Store.Tree.list room_tree ["state"; "m.room.member"] in
+              let f n (_, member_tree) =
+                let%lwt event_id = Store.Tree.get member_tree [] in
+                let%lwt json = Store.Tree.get tree ["events"; event_id] in
+                let event =
+                  Json_encoding.destruct Events.State_event.encoding
+                    (Ezjsonm.value_from_string json) in
+                match Events.State_event.get_event_content event with
+                | Member member ->
+                  if
+                    Events.Event_content.Member.get_membership member
+                    = Events.Event_content.Membership.Join
+                  then Lwt.return (n + 1)
+                  else Lwt.return n
+                | _ -> Lwt.return n in
+              Lwt_list.fold_left_s f 0 members in
+            let%lwt topic =
+              let%lwt event_id =
+                Store.Tree.find room_tree ["state"; "m.room.topic"] in
+              match event_id with
+              | None -> Lwt.return_none
+              | Some event_id -> (
+                let%lwt json = Store.Tree.get tree ["events"; event_id] in
+                let event =
+                  Json_encoding.destruct Events.State_event.encoding
+                    (Ezjsonm.value_from_string json) in
+                match Events.State_event.get_event_content event with
+                | Topic topic ->
+                  Lwt.return_some (Events.Event_content.Topic.get_topic topic)
+                | _ -> Lwt.return_none) in
+            let%lwt avatar_url =
+              let%lwt event_id =
+                Store.Tree.find room_tree ["state"; "m.room.avatar"] in
+              match event_id with
+              | None -> Lwt.return_none
+              | Some event_id -> (
+                let%lwt json = Store.Tree.get tree ["events"; event_id] in
+                let event =
+                  Json_encoding.destruct Events.State_event.encoding
+                    (Ezjsonm.value_from_string json) in
+                match Events.State_event.get_event_content event with
+                | Avatar avatar ->
+                  Lwt.return_some (Events.Event_content.Avatar.get_url avatar)
+                | _ -> Lwt.return_none) in
+            let room =
+              Public_rooms_chunk.make ~aliases:[] ?canonical_alias
+                ?name ~num_joined_members ~room_id ?topic ~world_readable:false
+                ~guest_can_join:false ?avatar_url ~federate:false () in
+            Lwt.return_some room)
+        rooms in
+    let response =
+      make ~chunk:public_rooms
+        ~total_room_count_estimate:(List.length public_rooms) ()
+      |> Json_encoding.construct encoding
+      |> Ezjsonm.value_to_string in
+    Dream.json response
+
+  let get_room_visibility t request =
+    let room_id = Dream.param request "room_id" in
+    let%lwt vis = Store.find t.store ["rooms"; room_id; "directory_visibility"] in
+    let visibility = match vis with Some "public" -> "public" | _ -> "private" in
+    Dream.json (Fmt.str {|{"visibility":"%s"}|} visibility)
+
+  let set_room_visibility t request =
+    let%lwt _request, body = Middleware.body request in
+    let%lwt body = body in
+    let room_id = Dream.param request "room_id" in
+    let req = Json_encoding.destruct Room_listing.Set_visibility.Request.encoding
+      (Ezjsonm.value_from_string body) in
+    let vis = Room_listing.Set_visibility.Request.get_visibility req in
+    Lwt_mutex.with_lock t.write_lock (fun () ->
+    let%lwt tree = Store.tree t.store in
+    let%lwt tree = match vis with
+      | Some Room.Visibility.Public ->
+        Store.Tree.add tree ["rooms"; room_id; "directory_visibility"] "public"
+      | _ ->
+        Store.Tree.remove tree ["rooms"; room_id; "directory_visibility"] in
+    let%lwt return =
+      Store.set_tree ~info:(Helper.info t ~message:"set room visibility")
+        t.store [] tree in
+    match return with
+    | Ok () -> Dream.json {|{}|}
+    | Error _ -> Dream.json ~status:`Internal_Server_Error {|{"errcode": "M_UNKNOWN"}|})
+
   let router (t : Common_routes.t) =
     let login_middleware =
       if t.disable_rate_limit then []
@@ -2001,6 +2242,9 @@ struct
           [Dream.post "/login" (login t)];
         Dream.get "/login" login_get;
         Dream.get "/directory/room/:alias" (resolve_alias t);
+        Dream.get "/publicRooms" (get_public_rooms t);
+        Dream.post "/publicRooms" (post_public_rooms t);
+        Dream.get "/directory/list/room/:room_id" (get_room_visibility t);
         Dream.get "/profile/:user_id" (get_profile t);
         Dream.get "/profile/:user_id/displayname" (get_displayname t);
         Dream.get "/profile/:user_id/avatar_url" (get_avatar_url t);
@@ -2020,6 +2264,7 @@ struct
             Dream.post "/rooms/:room_id/unban" (unban_from_room t);
             Dream.put "/directory/room/:alias" (create_alias t);
             Dream.delete "/directory/room/:alias" (delete_alias t);
+            Dream.put "/directory/list/room/:room_id" (set_room_visibility t);
             Dream.get "/rooms/:room_id/aliases" (get_room_aliases t);
             Dream.get "/rooms/:room_id/state/:event_type/:state_key"
               (get_room_state_event t ~with_state_key:true);

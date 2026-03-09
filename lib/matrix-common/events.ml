@@ -194,7 +194,7 @@ module Event_content = struct
         let of_tuple v =
           let room = v in
           {room} in
-        let with_tuple = obj1 (req "room" int) in
+        let with_tuple = obj1 (dft "room" int 50) in
         conv to_tuple of_tuple with_tuple
     end
 
