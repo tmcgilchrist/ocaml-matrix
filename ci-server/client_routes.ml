@@ -81,6 +81,11 @@ struct
             | None -> String.lowercase_ascii raw_user
           else Identifiers.User_id.to_string (String.lowercase_ascii raw_user) t.server_name in
         let%lwt pwd = Store.find t.store ["users"; user_id; "password"] in
+        let%lwt deactivated = Store.find t.store ["users"; user_id; "deactivated"] in
+        if deactivated = Some "true" then
+          Dream.json ~status:`Forbidden
+            {|{"errcode": "M_USER_DEACTIVATED", "error": "This account has been deactivated"}|}
+        else
         match pwd with
         | None ->
           Dream.json ~status:`Forbidden
@@ -122,6 +127,10 @@ struct
               Store.Tree.add tree ["devices"; device; "user_id"] user_id in
             let%lwt tree =
               Store.Tree.add tree ["devices"; device; "token"] token in
+            let%lwt tree =
+              match Request.get_initial_device_display_name login with
+              | Some dn -> Store.Tree.add tree ["devices"; device; "display_name"] dn
+              | None -> Lwt.return tree in
             (* update user *)
             let%lwt tree =
               Store.Tree.add tree ["users"; user_id; "devices"; device] device
@@ -209,7 +218,7 @@ struct
            room_alias)
     | Some room_id ->
       let response =
-        Response.make ~room_id ()
+        Response.make ~room_id ~servers:[t.server_name] ()
         |> Json_encoding.construct Response.encoding
         |> Ezjsonm.value_to_string in
       Dream.json response
@@ -435,15 +444,7 @@ struct
           emit_room_event t tree room_id user_id auth_events ["$" ^ last_eid] depth event_content "" in
         Lwt.return (tree, eid, depth)
       | None -> Lwt.return (tree, last_eid, depth) in
-    (* 7. m.room.topic (if provided) *)
-    let%lwt tree, last_eid, depth = match Request.get_topic create_room with
-      | Some topic ->
-        let event_content = Events.Event_content.Topic (Events.Event_content.Topic.make ~topic ()) in
-        let%lwt tree, _h, eid, depth =
-          emit_room_event t tree room_id user_id auth_events ["$" ^ last_eid] depth event_content "" in
-        Lwt.return (tree, eid, depth)
-      | None -> Lwt.return (tree, last_eid, depth) in
-    (* 8. canonical_alias (if alias provided) *)
+    (* 7. canonical_alias (if alias provided) *)
     let%lwt tree, last_eid, depth = match alias with
       | Some a ->
         let fqa = Fmt.str "#%s:%s" a t.server_name in
@@ -454,7 +455,7 @@ struct
           emit_room_event t tree room_id user_id auth_events ["$" ^ last_eid] depth event_content "" in
         Lwt.return (tree, eid, depth)
       | None -> Lwt.return (tree, last_eid, depth) in
-    (* 9. initial_state events *)
+    (* 8. initial_state events *)
     let%lwt tree, last_eid, depth = match Request.get_initial_state create_room with
       | None | Some [] -> Lwt.return (tree, last_eid, depth)
       | Some initial_events ->
@@ -465,6 +466,14 @@ struct
             emit_room_event t tree room_id user_id auth_events ["$" ^ prev_eid] d event_content sk in
           Lwt.return (tree, eid, d)
         ) (tree, last_eid, depth) initial_events in
+    (* 9. m.room.topic (if provided) - after initial_state so explicit topic takes precedence *)
+    let%lwt tree, last_eid, depth = match Request.get_topic create_room with
+      | Some topic ->
+        let event_content = Events.Event_content.Topic (Events.Event_content.Topic.make ~topic ()) in
+        let%lwt tree, _h, eid, depth =
+          emit_room_event t tree room_id user_id auth_events ["$" ^ last_eid] depth event_content "" in
+        Lwt.return (tree, eid, depth)
+      | None -> Lwt.return (tree, last_eid, depth) in
     (* Write head before invite processing so make_membership_event can read it *)
     let json = Json_encoding.(construct (list string) [last_eid]) |> Ezjsonm.value_to_string in
     let%lwt tree = Store.Tree.add tree ["rooms"; room_id; "head"] json in
@@ -517,6 +526,10 @@ struct
     let open Room_event.Put.State_event in
     let%lwt request, body = Middleware.body request in
     let%lwt body = body in
+    if String.length body > 65536 then
+      Dream.json ~status:`Payload_Too_Large
+        {|{"errcode": "M_TOO_LARGE", "error": "Event is too large"}|}
+    else
     let room_id = Dream.param request "room_id" in
     let event_type = Dream.param request "event_type" in
     let json = Ezjsonm.value_from_string body in
@@ -598,6 +611,33 @@ struct
     match state with
     | Error _ -> Dream.json ~status:`Bad_Request {|{"errcode": "M_UNKNOWN"}|}
     | Ok event_content -> (
+      (* Validate canonical alias if setting one *)
+      let%lwt validation_error = match event_content with
+        | Events.Event_content.Canonical_alias ca ->
+          let alias_opt = Option.join (Events.Event_content.Canonical_alias.get_alias ca) in
+          let alt_aliases = match Events.Event_content.Canonical_alias.get_alt_aliases ca with
+            | None -> [] | Some l -> l in
+          let all_aliases = (match alias_opt with Some a -> [a] | None -> []) @ alt_aliases in
+          Lwt_list.fold_left_s (fun err alias ->
+            match err with
+            | Some _ -> Lwt.return err
+            | None ->
+              match (try Some (Identifiers.Room_alias.of_string_exn alias) with _ -> None) with
+              | None -> Lwt.return_some ("M_INVALID_PARAM", Fmt.str "Invalid alias: %s" alias)
+              | Some (room_alias, _) ->
+                let%lwt target = Store.find t.store ["aliases"; room_alias] in
+                match target with
+                | None -> Lwt.return_some ("M_BAD_ALIAS", Fmt.str "Room alias %s not found" alias)
+                | Some rid when rid <> room_id ->
+                  Lwt.return_some ("M_BAD_ALIAS", Fmt.str "Room alias %s does not point to this room" alias)
+                | _ -> Lwt.return_none
+          ) None all_aliases
+        | _ -> Lwt.return_none in
+      match validation_error with
+      | Some (errcode, err) ->
+        Dream.json ~status:`Bad_Request
+          (Fmt.str {|{"errcode": "%s", "error": "%s"}|} errcode err)
+      | None ->
       match Dream.field request Middleware.logged_user with
       | Some user_id ->
         let%lwt b = Helper.is_room_user t room_id user_id in
@@ -675,6 +715,10 @@ struct
     let open Room_event.Put.Message_event in
     let%lwt request, body = Middleware.body request in
     let%lwt body = body in
+    if String.length body > 65536 then
+      Dream.json ~status:`Payload_Too_Large
+        {|{"errcode": "M_TOO_LARGE", "error": "Event is too large"}|}
+    else
     let event_type = Dream.param request "event_type" in
     match Dream.field request Middleware.logged_user with
     | Some user_id ->
@@ -1172,9 +1216,17 @@ struct
           let%lwt json = Store.get t.store ["events"; eid] in
           let event = Json_encoding.destruct Events.Pdu.encoding
             (Ezjsonm.value_from_string json) in
-          let content_json = Json_encoding.construct Events.Event_content.encoding
-            (Events.Pdu.get_event_content event) |> Ezjsonm.value_to_string in
-          Dream.json content_json
+          let format = Dream.query request "format" in
+          (match format with
+          | Some "event" ->
+            let state_event = pdu_to_state_event ~event_id_str:("$" ^ eid) event in
+            let resp_json = Json_encoding.construct Events.State_event.encoding state_event
+              |> Ezjsonm.value_to_string in
+            Dream.json resp_json
+          | _ ->
+            let content_json = Json_encoding.construct Events.Event_content.encoding
+              (Events.Pdu.get_event_content event) |> Ezjsonm.value_to_string in
+            Dream.json content_json)
 
   let get_room_event t request =
     let room_id = Dream.param request "room_id" in
@@ -1332,42 +1384,69 @@ struct
     let%lwt request, body = Middleware.body request in
     let%lwt body = body in
     let device_id = Dream.param request "device_id" in
-    let req = Json_encoding.destruct Devices.Put.Request.encoding
-      (Ezjsonm.value_from_string body) in
-    let display_name = Devices.Put.Request.get_display_name req in
-    Lwt_mutex.with_lock t.write_lock (fun () ->
-    let%lwt tree = Store.tree t.store in
-    let%lwt tree = match display_name with
-      | Some dn -> Store.Tree.add tree ["devices"; device_id; "display_name"] dn
-      | None -> Lwt.return tree in
-    let%lwt return =
-      Store.set_tree ~info:(Helper.info t ~message:"update device")
-        t.store [] tree in
-    match return with
-    | Ok () -> Dream.json {|{}|}
-    | Error _ -> Dream.json ~status:`Internal_Server_Error {|{"errcode": "M_UNKNOWN"}|})
+    match Dream.field request Middleware.logged_user with
+    | None -> assert false
+    | Some user_id ->
+      let%lwt exists = Store.find t.store ["users"; user_id; "devices"; device_id] in
+      match exists with
+      | None ->
+        Dream.json ~status:`Not_Found
+          {|{"errcode": "M_NOT_FOUND", "error": "Device not found"}|}
+      | Some _ ->
+        let req = Json_encoding.destruct Devices.Put.Request.encoding
+          (Ezjsonm.value_from_string body) in
+        let display_name = Devices.Put.Request.get_display_name req in
+        Lwt_mutex.with_lock t.write_lock (fun () ->
+        let%lwt tree = Store.tree t.store in
+        let%lwt tree = match display_name with
+          | Some dn -> Store.Tree.add tree ["devices"; device_id; "display_name"] dn
+          | None -> Lwt.return tree in
+        let%lwt return =
+          Store.set_tree ~info:(Helper.info t ~message:"update device")
+            t.store [] tree in
+        match return with
+        | Ok () -> Dream.json {|{}|}
+        | Error _ -> Dream.json ~status:`Internal_Server_Error {|{"errcode": "M_UNKNOWN"}|})
 
   let delete_device t request =
     let%lwt request, body = Middleware.body request in
-    let%lwt _body = body in
+    let%lwt body = body in
     let device_id = Dream.param request "device_id" in
     match Dream.field request Middleware.logged_user with
     | None -> assert false
     | Some user_id ->
-      Lwt_mutex.with_lock t.write_lock (fun () ->
-      let%lwt tree = Store.tree t.store in
-      let%lwt token = Store.Tree.find tree ["devices"; device_id; "token"] in
-      let%lwt tree = match token with
-        | Some tok -> Store.Tree.remove tree ["tokens"; tok]
-        | None -> Lwt.return tree in
-      let%lwt tree = Store.Tree.remove tree ["users"; user_id; "devices"; device_id] in
-      let%lwt tree = Store.Tree.remove tree ["devices"; device_id] in
-      let%lwt return =
-        Store.set_tree ~info:(Helper.info t ~message:"delete device")
-          t.store [] tree in
-      match return with
-      | Ok () -> Dream.json {|{}|}
-      | Error _ -> Dream.json ~status:`Internal_Server_Error {|{"errcode": "M_UNKNOWN"}|})
+      let%lwt exists = Store.find t.store ["users"; user_id; "devices"; device_id] in
+      match exists with
+      | None ->
+        Dream.json ~status:`Not_Found
+          {|{"errcode": "M_NOT_FOUND", "error": "Device not found"}|}
+      | Some _ ->
+        let json = try Some (Ezjsonm.value_from_string body) with _ -> None in
+        let auth_type = match json with
+          | Some json ->
+            (try Some (Ezjsonm.get_string (Ezjsonm.find json ["auth"; "type"]))
+             with _ -> None)
+          | None -> None in
+        match auth_type with
+        | None ->
+          let session = Uuidm.(v4_gen (Random.State.make_self_init ()) () |> to_string) in
+          Dream.json ~status:`Unauthorized
+            (Fmt.str {|{"flows": [{"stages": ["m.login.password"]}], "params": {}, "session": "%s"}|} session)
+        | Some _ ->
+          Lwt_mutex.with_lock t.write_lock (fun () ->
+          let%lwt tree = Store.tree t.store in
+          let%lwt token = Store.Tree.find tree ["devices"; device_id; "token"] in
+          let%lwt tree = match token with
+            | Some tok -> Store.Tree.remove tree ["tokens"; tok]
+            | None -> Lwt.return tree in
+          let%lwt tree = Store.Tree.remove tree ["users"; user_id; "devices"; device_id] in
+          let%lwt tree = Store.Tree.remove tree ["devices"; device_id] in
+          let%lwt return =
+            Store.set_tree ~info:(Helper.info t ~message:"delete device")
+              t.store [] tree in
+          match return with
+          | Ok () -> Dream.json {|{}|}
+          | Error _ -> Dream.json ~status:`Internal_Server_Error {|{"errcode": "M_UNKNOWN"}|})
 
   let logout_all t request =
     match Dream.field request Middleware.logged_user with
@@ -1510,7 +1589,7 @@ struct
            with _ -> "" in
          let logout_devices =
            try Ezjsonm.get_bool (Ezjsonm.find json ["logout_devices"])
-           with _ -> false in
+           with _ -> true in
          let gen = Random.State.make_self_init () in
          let salt = Uuidm.(v4_gen gen () |> to_string) in
          let digest = Digestif.BLAKE2B.hmac_string ~key:salt new_password in
@@ -1557,8 +1636,17 @@ struct
        | None ->
          let session = Uuidm.(v4_gen (Random.State.make_self_init ()) () |> to_string) in
          Dream.json ~status:`Unauthorized
-           (Fmt.str {|{"flows": [{"stages": ["m.login.dummy"]}], "params": {}, "session": "%s"}|} session)
-       | Some _ ->
+           (Fmt.str {|{"flows": [{"stages": ["m.login.password"]}], "params": {}, "session": "%s"}|} session)
+       | Some "m.login.password" ->
+         let password = try Ezjsonm.get_string (Ezjsonm.find json ["auth"; "password"]) with _ -> "" in
+         let%lwt salt = Store.get t.store ["users"; user_id; "salt"] in
+         let digest = Digestif.BLAKE2B.hmac_string ~key:salt password in
+         let%lwt stored_pwd = Store.get t.store ["users"; user_id; "password"] in
+         let pwd = Digestif.BLAKE2B.of_hex stored_pwd in
+         if not (Digestif.BLAKE2B.equal digest pwd) then
+           Dream.json ~status:`Unauthorized
+             {|{"errcode": "M_FORBIDDEN", "error": "Invalid password"}|}
+         else (
          Lwt_mutex.with_lock t.write_lock (fun () ->
          let%lwt tree = Store.tree t.store in
          (* Remove all devices and tokens *)
@@ -1579,6 +1667,8 @@ struct
          match return with
          | Ok () -> Dream.json {|{"id_server_unbind_result": "no-support"}|}
          | Error _ -> Dream.json ~status:`Internal_Server_Error {|{"errcode": "M_UNKNOWN"}|}))
+       | Some _ ->
+         Dream.json ~status:`Bad_Request {|{"errcode": "M_UNKNOWN", "error": "Unsupported auth type"}|})
 
   (* Whoami *)
   let whoami _t request =
@@ -1700,7 +1790,15 @@ struct
               Store.Tree.add tree ["tokens"; token; "device"] device_id in
             let expires_at =
               Float.to_string @@ (Unix.gettimeofday () +. 3600.) in
-            Store.Tree.add tree ["tokens"; token; "expires_at"] expires_at in
+            let%lwt tree =
+              Store.Tree.add tree ["tokens"; token; "expires_at"] expires_at in
+            let initial_display_name =
+              try Some (Ezjsonm.get_string (Ezjsonm.find json ["initial_device_display_name"]))
+              with _ -> None in
+            let%lwt tree = match initial_display_name with
+              | Some dn -> Store.Tree.add tree ["devices"; device_id; "display_name"] dn
+              | None -> Lwt.return tree in
+            Lwt.return tree in
         let%lwt return =
           Store.set_tree
             ~info:(info t ~message:"register user")
@@ -2231,6 +2329,41 @@ struct
     | Ok () -> Dream.json {|{}|}
     | Error _ -> Dream.json ~status:`Internal_Server_Error {|{"errcode": "M_UNKNOWN"}|})
 
+  let get_joined_members t request =
+    let room_id = Dream.param request "room_id" in
+    match Dream.field request Middleware.logged_user with
+    | None -> assert false
+    | Some user_id ->
+      let%lwt b = Helper.is_room_user t room_id user_id in
+      if not b then
+        Dream.json ~status:`Forbidden
+          {|{"errcode": "M_FORBIDDEN", "error": "Not a room member"}|}
+      else
+        let%lwt tree = Store.tree t.store in
+        let%lwt members = Store.Tree.list tree
+          ["rooms"; room_id; "state"; "m.room.member"] in
+        let%lwt joined = Lwt_list.filter_map_s (fun (member_user_id, member_tree) ->
+          let%lwt event_id = Store.Tree.get member_tree [] in
+          let%lwt json = Store.Tree.find tree ["events"; event_id] in
+          match json with
+          | None -> Lwt.return_none
+          | Some json ->
+            let event = Json_encoding.destruct Events.Pdu.encoding
+              (Ezjsonm.value_from_string json) in
+            (match Events.Pdu.get_event_content event with
+             | Member member when Events.Event_content.Member.get_membership member
+               = Events.Event_content.Membership.Join ->
+               let display_name = Option.join (Events.Event_content.Member.get_displayname member) in
+               let avatar_url = Option.join (Events.Event_content.Member.get_avatar_url member) in
+               let user_json = `O (
+                 (match display_name with Some dn -> [("display_name", `String dn)] | None -> [("display_name", `Null)]) @
+                 (match avatar_url with Some av -> [("avatar_url", `String av)] | None -> [("avatar_url", `Null)])) in
+               Lwt.return_some (member_user_id, user_json)
+             | _ -> Lwt.return_none)
+        ) members in
+        let joined_obj = `O (List.map (fun (uid, uj) -> (uid, uj)) joined) in
+        Dream.json (Ezjsonm.value_to_string (`O [("joined", joined_obj)]))
+
   let router (t : Common_routes.t) =
     let login_middleware =
       if t.disable_rate_limit then []
@@ -2282,8 +2415,11 @@ struct
               (state t ~with_state_key:false);
             Dream.put "/rooms/:room_id/send/:event_type/:txn_id"
               (send t);
+            Dream.post "/rooms/:room_id/send/:event_type"
+              (send t);
             Dream.get "/rooms/:room_id/event/:event_id" (get_room_event t);
             Dream.get "/rooms/:room_id/members" (get_room_members t);
+            Dream.get "/rooms/:room_id/joined_members" (get_joined_members t);
             Dream.get "/joined_rooms" (get_joined_rooms t);
             (* Profile *)
             Dream.put "/profile/:user_id/displayname" (set_displayname t);
