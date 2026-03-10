@@ -1,6 +1,6 @@
 (executable
  (name bench)
- (libraries matrix-current shexp.process))
+ (libraries matrix-current shexp.process mtime.clock.os))
 
 (rule
  (alias bench)

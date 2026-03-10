@@ -12,7 +12,7 @@ let sleep = Mimic.make ~name:"paf-sleep"
 type ctx = Mimic.ctx
 
 let default_ctx = Mimic.empty
-let httpaf_config = Mimic.make ~name:"httpaf-config"
+let h1_config = Mimic.make ~name:"h1-config"
 let error_handler mvar err = Lwt.async @@ fun () -> Lwt_mvar.put mvar err
 
 let response_handler mvar pusher resp body =
@@ -20,35 +20,35 @@ let response_handler mvar pusher resp body =
   let rec on_read buf ~off ~len =
     let str = Bigstringaf.substring buf ~off ~len in
     pusher (Some str);
-    Dream_httpaf_.Body.Reader.schedule_read ~on_eof ~on_read body in
-  Dream_httpaf_.Body.Reader.schedule_read ~on_eof ~on_read body;
+    H1.Body.Reader.schedule_read ~on_eof ~on_read body in
+  H1.Body.Reader.schedule_read ~on_eof ~on_read body;
   Lwt.async @@ fun () -> Lwt_mvar.put mvar resp
 
 let rec unroll body stream =
   let open Lwt.Infix in
   Lwt_stream.get stream >>= function
   | Some str ->
-    Log.debug (fun m -> m "Transmit to HTTP/AF: %S." str);
-    Dream_httpaf_.Body.Writer.write_string body str;
+    Log.debug (fun m -> m "Transmit to H1: %S." str);
+    H1.Body.Writer.write_string body str;
     unroll body stream
   | None ->
-    Log.debug (fun m -> m "Close the HTTP/AF writer.");
-    Dream_httpaf_.Body.Writer.close body;
+    Log.debug (fun m -> m "Close the H1 writer.");
+    H1.Body.Writer.close body;
     Lwt.return_unit
 
-let transmit cohttp_body httpaf_body =
+let transmit cohttp_body h1_body =
   match cohttp_body with
-  | `Empty -> Dream_httpaf_.Body.Writer.close httpaf_body
+  | `Empty -> H1.Body.Writer.close h1_body
   | `String str ->
-     Dream_httpaf_.Body.Writer.write_string httpaf_body str;
-     Dream_httpaf_.Body.Writer.close httpaf_body
+     H1.Body.Writer.write_string h1_body str;
+     H1.Body.Writer.close h1_body
   | `Strings sstr ->
-     List.iter (Dream_httpaf_.Body.Writer.write_string httpaf_body) sstr;
-     Dream_httpaf_.Body.Writer.close httpaf_body
-  | `Stream stream -> Lwt.async @@ fun () -> unroll httpaf_body stream
+     List.iter (H1.Body.Writer.write_string h1_body) sstr;
+     H1.Body.Writer.close h1_body
+  | `Stream stream -> Lwt.async @@ fun () -> unroll h1_body stream
 
 exception Internal_server_error
-exception Invalid_response_body_length of Dream_httpaf_.Response.t
+exception Invalid_response_body_length of H1.Response.t
 exception Malformed_response of string
 
 let with_uri uri ctx =
@@ -91,36 +91,39 @@ let with_host headers uri =
     match Uri.port uri with
     | Some port -> Fmt.str "%s:%d" hostname port
     | None -> hostname in
-  Dream_httpaf_.Headers.add_unless_exists headers "host" hostname
+  H1.Headers.add_unless_exists headers "host" hostname
 
 let with_transfer_encoding ~chunked (meth : Cohttp.Code.meth) body headers =
   match
-    meth, chunked, body, Dream_httpaf_.Headers.get headers "content-length"
+    meth, chunked, body, H1.Headers.get headers "content-length"
   with
   | `GET, _, _, _ -> headers
   | _, (None | Some false), _, Some _ -> headers
   | _, Some true, _, (Some _ | None) | _, None, `Stream _, None ->
     (* XXX(dinosaure): I'm not sure that the [Some _] was right. *)
-    Dream_httpaf_.Headers.add_unless_exists headers "transfer-encoding" "chunked"
+    H1.Headers.add_unless_exists headers "transfer-encoding" "chunked"
   | _, (None | Some false), `Empty, None ->
-     Dream_httpaf_.Headers.add_unless_exists headers "content-length" "0"
+     H1.Headers.add_unless_exists headers "content-length" "0"
   | _, (None | Some false), `String str, None ->
-     Dream_httpaf_.Headers.add_unless_exists headers "content-length"
+     H1.Headers.add_unless_exists headers "content-length"
       (string_of_int (String.length str))
   | _, (None | Some false), `Strings sstr, None ->
     let len = List.fold_right (( + ) <.> String.length) sstr 0 in
-    Dream_httpaf_.Headers.add_unless_exists headers "content-length"
+    H1.Headers.add_unless_exists headers "content-length"
       (string_of_int len)
   | _, Some false, `Stream _, None ->
     invalid_arg "Impossible to transfer a stream with a content-length value"
 
-module Dream_httpaf_Client_connection = struct
-  include Dream_httpaf_.Client_connection
+module H1_Client_connection = struct
+  include H1.Client_connection
 
   let yield_reader _ = assert false
 
   let next_read_operation t =
-    (next_read_operation t :> [ `Close | `Read | `Yield ])
+    (next_read_operation t :> [ `Close | `Read | `Yield | `Upgrade ])
+
+  let next_write_operation t =
+    (next_write_operation t :> [ `Close of int | `Write of Bigstringaf.t Faraday.iovec list | `Yield | `Upgrade ])
 end
 
 let call
@@ -133,22 +136,22 @@ let call
   Log.debug (fun m -> m "Fill the context with %a." Uri.pp uri);
   let ctx = with_uri uri ctx in
   let config =
-    match Mimic.get httpaf_config ctx with
+    match Mimic.get h1_config ctx with
     | Some config -> config
-    | None -> Dream_httpaf_.Config.default in
+    | None -> H1.Config.default in
   let headers =
     match headers with
     | Some headers ->
-      Dream_httpaf_.Headers.of_list (Cohttp.Header.to_list headers)
-    | None -> Dream_httpaf_.Headers.empty in
+      H1.Headers.of_list (Cohttp.Header.to_list headers)
+    | None -> H1.Headers.empty in
   let headers = with_host headers uri in
   let headers = with_transfer_encoding ~chunked meth cohttp_body headers in
   let meth =
     match meth with
-    | #Dream_httpaf_.Method.t as meth -> meth
+    | #H1.Method.t as meth -> meth
     | #Cohttp.Code.meth as meth -> `Other (Cohttp.Code.string_of_method meth)
   in
-  let req = Dream_httpaf_.Request.create ~headers meth (Uri.path_and_query uri) in
+  let req = H1.Request.create ~headers meth (Uri.path_and_query uri) in
   let stream, pusher = Lwt_stream.create () in
   let mvar_res = Lwt_mvar.create_empty () in
   let mvar_err = Lwt_mvar.create_empty () in
@@ -159,13 +162,12 @@ let call
   | Ok flow -> (
     let error_handler = error_handler mvar_err in
     let response_handler = response_handler mvar_res pusher in
-    let conn = Dream_httpaf_.Client_connection.create ~config () in
-    let httpaf_body =
-      Dream_httpaf_.Client_connection.request conn ~error_handler
-        ~response_handler req in
+    let h1_body, conn =
+      H1.Client_connection.request ~config req ~error_handler
+        ~response_handler in
     Lwt.async (fun () ->
-        Dream_paf.Paf.run (module Dream_httpaf_Client_connection) conn flow);
-    transmit cohttp_body httpaf_body;
+        Paf.run (module H1_Client_connection) conn flow);
+    transmit cohttp_body h1_body;
     Log.debug (fun m -> m "Body transmitted.");
     Lwt.pick
       [
@@ -182,32 +184,38 @@ let call
     | `Response resp ->
       Log.debug (fun m -> m "Response received.");
       let version =
-        match resp.Dream_httpaf_.Response.version with
-        | {Dream_httpaf_.Version.major= 1; minor= 0} -> `HTTP_1_0
+        match resp.H1.Response.version with
+        | {H1.Version.major= 1; minor= 0} -> `HTTP_1_0
         | {major= 1; minor= 1} -> `HTTP_1_1
         | {major; minor} -> `Other (Fmt.str "%d.%d" major minor) in
       let status =
         match
-          (resp.Dream_httpaf_.Response.status
-            :> [ Cohttp.Code.status | Dream_httpaf_.Status.t ])
+          (resp.H1.Response.status
+            :> [ Cohttp.Code.status | H1.Status.t ])
         with
         | #Cohttp.Code.status as status -> status
-        | #Dream_httpaf_.Status.t as status ->
-          `Code (Dream_httpaf_.Status.to_code status) in
+        | #H1.Status.t as status ->
+          `Code (H1.Status.to_code status) in
       let encoding =
         match meth with
-        | #Dream_httpaf_.Method.standard as meth -> (
-          match Dream_httpaf_.Response.body_length ~request_method:meth resp with
+        | #H1.Method.standard as meth -> (
+          match H1.Response.body_length ~request_method:meth resp with
           | `Chunked | `Close_delimited -> Cohttp.Transfer.Chunked
           | `Error _err -> raise Internal_server_error
           | `Fixed length -> Cohttp.Transfer.Fixed length)
         | _ -> Cohttp.Transfer.Chunked in
       let headers =
         Cohttp.Header.of_list
-          (Dream_httpaf_.Headers.to_list resp.Dream_httpaf_.Response.headers)
+          (H1.Headers.to_list resp.H1.Response.headers)
       in
       let resp = Cohttp.Response.make ~version ~status ~encoding ~headers () in
       Lwt.return (resp, `Stream stream))
+
+type 'a io = 'a Lwt.t
+type body = Cohttp_lwt.Body.t
+type 'a with_context = ?ctx:ctx -> 'a
+
+let map_context v f ?ctx = f (v ?ctx)
 
 open Lwt.Infix
 
@@ -225,6 +233,8 @@ let put ?ctx ?body ?chunked ?headers uri =
 
 let patch ?ctx ?body ?chunked ?headers uri =
   call ?ctx ?body ?chunked ?headers `PATCH uri
+
+let set_cache _call = ()
 
 let post_form ?ctx:_ ?headers:_ ~params:_ _uri = assert false (* TODO *)
 

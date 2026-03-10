@@ -14,29 +14,32 @@
  (description "A minimalist matrix server for the hosting of CI trigerred messages")
  (tags ("org:mirage"))
  (depends
-  (ocaml (>= 4.11))
+  (ocaml (>= 5.2))
   (matrix-ctos (= :version))
   (matrix-stos (= :version))
    dream-mirage
    (lwt_ppx (>= 2.1.0))
-   astring
+    astring
+  (angstrom (>= 0.15.0))
    base64
    bheap
+   digestif
    (cmdliner (>= 1.1.0))
-    ezjsonm
+   (ezjsonm (>= 1.3))
     fmt
     (irmin-fs (>= 3.0))
     (irmin-git (>= 3.6))
     logs
     (tcpip (>= 7.0.0))
     mirage-crypto-ec
+    mirage-crypto-rng
     mirage-time
     mirage-time-unix
     mirage-clock-unix
     mirage-crypto-rng-mirage
     mirage-kv
     ca-certs-nss
-    (ppxlib (>= 0.16.0))
+    (ppxlib (>= 0.28.0))
     uuidm
     x509
     (shexp :with-test)))
@@ -47,12 +50,12 @@
  (description "Core library of the matrix spec")
  (tags ("org:mirage"))
  (depends
-  (ocaml (>= 4.11))
-   ezjsonm
+  (ocaml (>= 5.2))
+  (ezjsonm (>= 1.3))
    fmt
    logs
    (cmdliner (>= 1.1.0))
-   (ppxlib (>= 0.16.0))))
+   (ppxlib (>= 0.28.0))))
 
 (package
  (name matrix-ctos)
@@ -60,12 +63,12 @@
  (description "Library for the client to server endpoints of matrix protocole")
  (tags ("org:mirage"))
  (depends
-  (ocaml (>= 4.11))
+  (ocaml (>= 5.2))
   (matrix-common (= :version))
-   ezjsonm
+  (ezjsonm (>= 1.3))
    fmt
    logs
-  (ppxlib (>= 0.16.0))))
+  (ppxlib (>= 0.28.0))))
 
 (package
  (name matrix-stos)
@@ -73,14 +76,14 @@
  (description "Library for the server to server endpoints of matrix protocole")
  (tags ("org:mirage"))
  (depends
-  (ocaml (>= 4.11))
+  (ocaml (>= 5.2))
   (matrix-common (= :version))
-   ezjsonm
+  (ezjsonm (>= 1.3))
    fmt
    logs
    mirage-crypto-ec
    x509
-  (ppxlib (>= 0.16.0))))
+  (ppxlib (>= 0.28.0))))
 
 (package
  (name matrix-current)
@@ -88,17 +91,18 @@
  (description "A minimalist matrix client for an ocurrent plugin")
  (tags ("org:mirage"))
  (depends
-  (ocaml (>= 4.11))
+  (ocaml (>= 5.2))
   (matrix-ctos (= :version))
   (current (>= 0.6.4))
    cohttp
    cohttp-lwt
    cohttp-lwt-unix
-   ezjsonm
+  (ezjsonm (>= 1.3))
+   cmdliner
    fmt
    logs
    (lwt (>= 5.6.1))
- (ppxlib (>= 0.16.0))
+ (ppxlib (>= 0.28.0))
   uuidm
   (ppx_deriving_yojson (>= 3.7.0))
   (shexp :with-test)))

@@ -12,13 +12,11 @@ open Common_routes
 *)
 
 module Make
-    (Pclock : Mirage_clock.PCLOCK)
-    (Time : Mirage_time.S)
     (Stack : Tcpip.Stack.V4V6) =
 struct
-  module Dream = Dream__mirage.Mirage.Make (Pclock) (Time) (Stack)
-  module Middleware = Middleware.Make (Pclock) (Time) (Stack)
-  module Helper = Helper.Make (Pclock) (Time) (Stack)
+  module Dream = Dream__mirage.Mirage.Make (Stack)
+  module Middleware = Middleware.Make (Stack)
+  module Helper = Helper.Make (Stack)
   open Helper
 
   let sign t encoding =
@@ -49,8 +47,7 @@ struct
            defined *)
         match
           Base64.encode ~pad:false
-            (Cstruct.to_string
-            @@ Mirage_crypto_ec.Ed25519.pub_to_cstruct t.pub_key)
+            (Mirage_crypto_ec.Ed25519.pub_to_octets t.pub_key)
         with
         | Ok base64_key ->
           let response =
@@ -92,8 +89,7 @@ struct
             | Some _query_criteria -> (
               match
                 Base64.encode ~pad:false
-                  (Cstruct.to_string
-                  @@ Mirage_crypto_ec.Ed25519.pub_to_cstruct t.pub_key)
+                  (Mirage_crypto_ec.Ed25519.pub_to_octets t.pub_key)
               with
               | Ok base64_key ->
                 [
@@ -128,8 +124,7 @@ struct
           then
             match
               Base64.encode ~pad:false
-                (Cstruct.to_string
-                @@ Mirage_crypto_ec.Ed25519.pub_to_cstruct t.pub_key)
+                (Mirage_crypto_ec.Ed25519.pub_to_octets t.pub_key)
             with
             | Ok base64_key ->
               [

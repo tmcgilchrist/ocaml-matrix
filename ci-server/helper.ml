@@ -2,11 +2,9 @@ open Matrix_common
 open Store
 
 module Make
-    (Pclock : Mirage_clock.PCLOCK)
-    (Time : Mirage_time.S)
     (Stack : Tcpip.Stack.V4V6) =
 struct
-  module Dream = Dream__mirage.Mirage.Make (Pclock) (Time) (Stack)
+  module Dream = Dream__mirage.Mirage.Make (Stack)
 
   let is_room_user (t : Common_routes.t) room_id user_id =
     let%lwt tree = Store.tree t.store in
@@ -24,8 +22,10 @@ struct
       | Member member -> (
         match Events.Event_content.Member.get_membership member with
         | Join -> Lwt.return true
+        | Invite -> Lwt.return false
         | Leave -> Lwt.return false
-        | _ -> assert false)
+        | Ban -> Lwt.return false
+        | Knock -> Lwt.return false)
       | _ -> assert false)
 
   let time () = Unix.time () |> Float.to_int |> ( * ) 1000
@@ -44,8 +44,8 @@ struct
       |> Json_encoding.canonize
       |> Ezjsonm.value_to_string in
     let sha256 =
-      Mirage_crypto.Hash.SHA256.digest (Cstruct.of_string string_pdu)
-      |> Cstruct.to_string
+      Digestif.SHA256.digest_string string_pdu
+      |> Digestif.SHA256.to_raw_string
       |> Base64.encode_string ~pad:false ~alphabet:Base64.default_alphabet in
     let hash = Pdu.Hashes.make ~sha256 () in
     let pdu = Pdu.set_hashes pdu (Some hash) in
@@ -55,9 +55,7 @@ struct
       |> Json_encoding.canonize
       |> Ezjsonm.value_to_string in
     let signature =
-      Mirage_crypto_ec.Ed25519.sign ~key:t.priv_key
-        (Cstruct.of_string string_pdu)
-      |> Cstruct.to_string
+      Mirage_crypto_ec.Ed25519.sign ~key:t.priv_key string_pdu
       |> Base64.encode_string ~pad:false in
     let signatures = Pdu.get_signatures pdu in
     let signatures =
@@ -83,8 +81,8 @@ struct
       |> Json_encoding.canonize
       |> Ezjsonm.value_to_string in
     let sha256 =
-      Mirage_crypto.Hash.SHA256.digest (Cstruct.of_string string_pdu)
-      |> Cstruct.to_string
+      Digestif.SHA256.digest_string string_pdu
+      |> Digestif.SHA256.to_raw_string
       |> Base64.encode_string ~pad:false ~alphabet in
     sha256
 
@@ -106,7 +104,7 @@ struct
     try
       let%lwt resp, body = Paf_cohttp.get ~headers ~ctx:t.ctx uri in
       let%lwt body = Cohttp_lwt.Body.to_string body in
-      match Cohttp_lwt.Response.status resp with
+      match Cohttp.Response.status resp with
       | `OK -> (
         let well_known =
           Json_encoding.destruct Response.encoding
@@ -154,7 +152,7 @@ struct
     match Base64.decode ~pad:false key with
     | Error _ -> Lwt.return false
     | Ok key -> (
-      match Mirage_crypto_ec.Ed25519.pub_of_cstruct (Cstruct.of_string key) with
+      match Mirage_crypto_ec.Ed25519.pub_of_octets key with
       | Error _ -> Lwt.return false
       | Ok key -> (
         match Base64.decode ~pad:false signature with
@@ -162,8 +160,8 @@ struct
         | Ok signature ->
           let verify =
             Mirage_crypto_ec.Ed25519.verify ~key
-              (Cstruct.of_string signature)
-              ~msg:(Cstruct.of_string string_pdu) in
+              signature
+              ~msg:string_pdu in
           Lwt.return verify))
 
   let check_event_signature (t : Common_routes.t) origin event =
@@ -213,8 +211,10 @@ struct
       Lwt.return @@ not @@ List.exists (Bool.equal false) checks
 
   (* Use older/replaced events once they are implemented *)
-  let get_room_prev_events (t : Common_routes.t) room_id =
-    let%lwt tree = Store.tree t.store in
+  let get_room_prev_events ?from_tree (t : Common_routes.t) room_id =
+    let%lwt tree = match from_tree with
+      | Some tr -> Lwt.return tr
+      | None -> Store.tree t.store in
     let%lwt json = Store.Tree.get tree ["rooms"; room_id; "head"] in
     let events_id =
       Ezjsonm.from_string json |> Json_encoding.(destruct (list string)) in
@@ -277,7 +277,7 @@ struct
           ~pdus:events ()
         |> Json_encoding.construct Request.encoding in
       let content = Some body in
-      let txn_id = Uuidm.(v `V4 |> to_string) in
+      let txn_id = Uuidm.(v4_gen (Random.State.make_self_init ()) () |> to_string) in
       let path = "/_matrix/federation/v1/send/" ^ txn_id in
       let%lwt host, port = resolve_server_name t server_name in
       let uri = Uri.make ~scheme:"https" ~port ~host ~path () in
@@ -289,8 +289,7 @@ struct
         |> Json_encoding.sort
         |> Ezjsonm.value_to_string in
       let signature =
-        Mirage_crypto_ec.Ed25519.sign ~key:t.priv_key (Cstruct.of_string json)
-        |> Cstruct.to_string
+        Mirage_crypto_ec.Ed25519.sign ~key:t.priv_key json
         |> Base64.encode_string ~pad:false in
       let headers =
         Cohttp.Header.add headers "Authorization"

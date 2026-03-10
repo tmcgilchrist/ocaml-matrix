@@ -4,8 +4,7 @@ let gen_signature key encoding obj =
   let encoded = construct encoding obj |> canonize |> Ezjsonm.value_to_string in
   Result.get_ok
   @@ Base64.encode ~pad:false
-  @@ Cstruct.to_string
-  @@ Mirage_crypto_ec.Ed25519.sign ~key (Cstruct.of_string encoded)
+  @@ Mirage_crypto_ec.Ed25519.sign ~key encoded
 
 let encoding keys encoding =
   let to_tuple t =
